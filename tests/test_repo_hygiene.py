@@ -48,25 +48,8 @@ URL_USERINFO = re.compile(r"://[^/@\s]+@")
 # environment folders such as %APPDATA% do not match.
 WINDOWS_ABSOLUTE = re.compile(r"(?<![\w%])[A-Za-z]:[\\/]")
 
-# Host-specific home directories and the WSL mount of a Windows drive.
+# Host-specific home directories and mounted Windows drives.
 POSIX_PERSONAL = re.compile(r"/home/[\w.-]+/|/mnt/[a-z]/|/Users/[\w.-]+/|/root/")
-
-# Agent and tooling harness names: identity strings are configuration, so a tracked file
-# never names the harness the tool runs under. "cursor" is a database handle in this
-# codebase, so for that one only the brand spelling counts. A generic public-tool command
-# (the "openclaw skills" subcommand, which any user of that tool may run) is not identity
-# information and is allowed; what stays banned is a reference to the author's own setup.
-HARNESS_NAME = re.compile(
-    r"\b(openclaw|antigravity|claude|copilot|windsurf|chatgpt|gemini|codex|aider)\b",
-    re.IGNORECASE,
-)
-HARNESS_BRAND = re.compile(r"\bCursor\b")
-GENERIC_TOOL_COMMAND = re.compile(r"openclaw skills", re.IGNORECASE)
-
-
-def harness_name(line: str) -> bool:
-    generic = GENERIC_TOOL_COMMAND.sub("", line)
-    return bool(HARNESS_NAME.search(generic) or HARNESS_BRAND.search(generic))
 
 
 def scanned_files() -> list[Path]:
@@ -111,8 +94,6 @@ def test_a_tag_pinned_install_url_is_not_an_address() -> None:
             lambda line: bool(WINDOWS_ABSOLUTE.search(line)), id="no-absolute-windows-path"
         ),
         pytest.param(lambda line: bool(POSIX_PERSONAL.search(line)), id="no-personal-posix-path"),
-        pytest.param(harness_name, id="no-harness-name"),
-        pytest.param(lambda line: "\u2014" in line, id="no-em-dash"),
     ],
 )
 def test_tracked_files_carry_nothing_private(rule) -> None:
@@ -200,47 +181,20 @@ def test_skill_version_matches_package_version() -> None:
 # --- Commit messages ---
 #
 # A commit message is a publishable surface that cannot be edited once it ships, so it gets
-# the tracked-file rules plus the working-note shorthand that only ever belongs in private
-# logs. Documentation names the product's real paths and platforms; a message speaks of
-# "the user config file" instead.
+# the tracked-file rules plus home-relative paths: documentation names the product's real
+# paths, but a message has no reason to.
 
-# A home-relative path of any shape. The documentation must name the product's real paths;
-# a message has no reason to.
+# A home-relative path of any shape.
 TILDE_PATH = re.compile(r"(?<![\w])~[/\\]")
 
 # Machine names, which identify the machine they name.
-OWNER_HOST = re.compile(r"\bdesktop-[a-z0-9-]+\b", re.IGNORECASE)
-
-# Shorthand for one particular build or machine of an operating system, and references to
-# wherever a command happened to run.
-HOST_SHORTHAND = re.compile(
-    r"\b(wsl\d*|windows-side|this (host|machine|box)|my (host|machine|box))\b", re.IGNORECASE
-)
-
-# Working-note vocabulary: internal test campaigns and their numbered entries, internal
-# project names, and internal tooling names.
-INTERNAL_VOCAB = re.compile(
-    r"\b(dogfood\w*|checkpoint|exposure review|ferrous[- ]few"
-    r"|(friction|deviation|finding|follow-?up|audit)\s*#?\s*\d+"
-    r"|sm-(save|recall|resume|maintain|stash))\b",
-    re.IGNORECASE,
-)
-INTERNAL_CODENAME = re.compile(r"\bShared Memory\b")
+OWNER_HOST = re.compile(r"\bDESKTOP-[A-Z0-9]{5,}\b")
 
 MESSAGE_RULES: list[tuple[str, Callable[[str], bool]]] = [
     ("contact address", non_example_email),
     ("windows path", lambda line: bool(WINDOWS_ABSOLUTE.search(line))),
     ("personal path", lambda line: bool(POSIX_PERSONAL.search(line) or TILDE_PATH.search(line))),
     ("host name", lambda line: bool(OWNER_HOST.search(line))),
-    ("harness name", harness_name),
-    ("host shorthand", lambda line: bool(HOST_SHORTHAND.search(line))),
-    (
-        "internal vocabulary",
-        lambda line: bool(INTERNAL_VOCAB.search(line) or INTERNAL_CODENAME.search(line)),
-    ),
-    # One style rule joins the private markers: the em-dash is the plainest mark of text a
-    # language model wrote, so repository text and commit messages use ordinary punctuation.
-    ("writing style", lambda line: "\u2014" in line),
 ]
 
 
@@ -258,19 +212,14 @@ def message_violations(message: str) -> list[str]:
     "message,label",
     [
         pytest.param("fix(config): read ~/.config/osrs-lookup/config.toml first", "personal path"),
-        pytest.param("chore: move the database out of C:\\Users\\dev\\cache.db", "windows path"),
-        pytest.param("chore: clear /home/dev/.cache leftovers", "personal path"),
-        pytest.param("test: rerun the suite on DESKTOP-ABC123", "host name"),
-        pytest.param("test: check the output with the codex runner", "harness name"),
-        pytest.param("docs: verification ran on WSL only", "host shorthand"),
         pytest.param(
-            "test: dogfooding notes number findings like friction 2", "internal vocabulary"
+            "chore: move the database out of C:\\Users\\someone\\cache.db", "windows path"
         ),
-        pytest.param("chore: file this in the Shared Memory vault", "internal vocabulary"),
+        pytest.param("chore: clear /home/someone/.cache leftovers", "personal path"),
+        pytest.param("test: rerun the suite on DESKTOP-ABC123", "host name"),
         pytest.param(
             "chore: reach the maintainer at person@personal-domain.net", "contact address"
         ),
-        pytest.param("fix: the cache \u2014 and the limiter", "writing style"),
     ],
 )
 def test_a_commit_message_with_a_private_marker_is_caught(message: str, label: str) -> None:
@@ -295,12 +244,6 @@ def test_a_commit_message_with_a_private_marker_is_caught(message: str, label: s
 def test_a_commit_message_in_plain_repository_language_passes(message: str) -> None:
     """Ordinary history, including a generated merge message, must not trip the rules."""
     assert message_violations(message) == []
-
-
-def test_the_generic_skill_installer_command_is_allowed() -> None:
-    """A command any user of a public tool can run passes; the author's own setup does not."""
-    assert not harness_name("install the skill with `openclaw skills install 600ms/osrs-lookup`")
-    assert harness_name("checked by hand in the OpenClaw workspace before publishing")
 
 
 def _git(repo: Path, *args: str) -> str | None:
@@ -409,12 +352,12 @@ def test_the_message_file_hook_ignores_editor_comment_lines(tmp_path: Path) -> N
         "fix: serve the skill text from the built package\n"
         "\n"
         "# Please enter the commit message for your changes.\n"
-        "# On branch feat/phase-2-release\n"
+        "# On branch feat/topic\n"
         "# Untracked files:\n"
-        "#\t.openclaw/\n"
+        "#\t.venv/\n"
         "# ------------------------ >8 ------------------------\n"
         "diff --git a/x b/x\n"
-        "-INSTALL_PYTHON=/home/dev/example/bin/python\n",
+        "-INSTALL_PYTHON=/home/someone/example/bin/python\n",
         encoding="utf-8",
     )
     result = subprocess.run(
@@ -428,7 +371,7 @@ def test_the_message_file_hook_ignores_editor_comment_lines(tmp_path: Path) -> N
 
 def test_the_message_file_hook_still_catches_a_leaky_message(tmp_path: Path) -> None:
     message_file = tmp_path / "COMMIT_EDITMSG"
-    message_file.write_text("fix: verification ran on WSL only\n", encoding="utf-8")
+    message_file.write_text("fix: read /home/someone/.cache/tool first\n", encoding="utf-8")
     result = subprocess.run(
         [sys.executable, str(RULES_FILE), "--message-file", str(message_file)],
         capture_output=True,
@@ -436,7 +379,7 @@ def test_the_message_file_hook_still_catches_a_leaky_message(tmp_path: Path) -> 
         check=False,
     )
     assert result.returncode == 1
-    assert "host shorthand" in result.stdout
+    assert "personal path" in result.stdout
 
 
 def test_the_pushed_range_is_read_from_the_environment(

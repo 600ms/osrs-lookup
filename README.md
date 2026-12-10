@@ -50,13 +50,20 @@ installers below do that placement for you:
 ```bash
 gh skill install 600ms/osrs-lookup osrs-wiki-lookup   # GitHub CLI
 npx skills add 600ms/osrs-lookup                      # skills CLI
-openclaw skills install git:600ms/osrs-lookup         # openclaw skills
+openclaw skills install <checkout>/skills/osrs-wiki-lookup   # openclaw skills
 ```
 
-or place it yourself. Replace `<skills-directory>` with the skills location your host
+The `openclaw skills` line installs the skill directory from a checkout of this
+repository. Its `git:` form expects `SKILL.md` at the repository root, which this
+layout does not use. Add `--agent <id>` on a host configured with more than one
+agent, and use the manual placement below where an install policy blocks local
+paths.
+
+Or place it yourself. Replace `<skills-directory>` with the skills location your host
 documents, keeping the `osrs-wiki-lookup/SKILL.md` name:
 
 ```bash
+mkdir -p <skills-directory>/osrs-wiki-lookup
 osrs-lookup skill > <skills-directory>/osrs-wiki-lookup/SKILL.md
 osrs-lookup skill --check <skills-directory>/osrs-wiki-lookup/SKILL.md
 ```

@@ -174,10 +174,11 @@ Each rule has a test in `tests/`. Tests inject a mock transport, so they never c
 | The server registers seven tools in a fixed order, each annotated read-only, non-destructive, idempotent and open-world | `tests/test_server.py` |
 | A failed tool call returns the failure envelope, with terminal errors marked not retryable | `tests/test_server.py` |
 | The MCP server refuses to start without a contact, over real stdio | `tests/test_server.py` |
-| Tracked files carry no contact address, personal path or harness name | `tests/test_repo_hygiene.py` |
+| Tracked files carry no contact address or personal path | `tests/test_repo_hygiene.py` |
+| Commit messages carry no contact address, personal path or machine name | `tests/test_repo_hygiene.py` |
 | A wheel install, with no checkout to read, prints and checks the skill at the package version | `tests/test_skill.py` |
 
 ## Later, not now
 
-- Published packages on a package index, and a public repository.
+- Published packages on a package index.
 - Adapters for other OSRS data sources.
