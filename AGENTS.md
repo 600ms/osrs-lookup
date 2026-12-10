@@ -34,7 +34,7 @@ A lookup makes no network request until a contact is configured (`OSRS_LOOKUP_CO
 ## Guardrails
 
 - **Never add a second path to the network.** New lookups go through `UpstreamClient`. No scraping, no HTML parsing, no browser automation, no generic URL fetcher.
-- **Contact stays in configuration.** Never add a default contact or a default `User-Agent` to the package, and never commit a contact value, a personal path or a tooling-harness name. `tests/test_repo_hygiene.py` enforces this.
+- **Contact stays in configuration.** Never add a default contact or a default `User-Agent` to the package, and never commit a contact value or a personal path. `tests/test_repo_hygiene.py` enforces this.
 - **Cache admin is content-only.** `cache clear` deletes `content` rows only. No code path that an agent can reach may reset the limiter or the budget.
 - **Terminal errors stay terminal.** `rate_limited` and `budget_exhausted` report a recovery condition and never look retryable.
 - **Keep the core synchronous.** The client and the store are sync; MCP handlers are plain sync functions.
