@@ -43,7 +43,9 @@ The server exits at startup when no contact is configured.
 
 ### 3. Install the companion skill (optional)
 
-With a host installer:
+A skill is a small Markdown file that tells an agent when and how to use this tool.
+Installing it means placing that file where your host or agent loads skills from; the
+installers below do that placement for you:
 
 ```bash
 gh skill install 600ms/osrs-lookup osrs-wiki-lookup   # GitHub CLI
@@ -51,12 +53,16 @@ npx skills add 600ms/osrs-lookup                      # skills CLI
 openclaw skills install git:600ms/osrs-lookup         # openclaw skills
 ```
 
-or copy the canonical text by hand into your host's skills directory:
+or place it yourself. Replace `<skills-directory>` with the skills location your host
+documents, keeping the `osrs-wiki-lookup/SKILL.md` name:
 
 ```bash
 osrs-lookup skill > <skills-directory>/osrs-wiki-lookup/SKILL.md
 osrs-lookup skill --check <skills-directory>/osrs-wiki-lookup/SKILL.md
 ```
+
+`osrs-lookup skill --check` compares the placed copy with the text this install carries
+and reports any difference or version drift; it never writes to the path.
 
 The MCP server gives an agent the lookup tools; the skill teaches it when to reach for them and how to use them politely. The tools work without the skill, and the skill is what keeps a first session inside one request budget.
 
