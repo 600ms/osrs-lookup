@@ -1,0 +1,585 @@
+"""The lookups. The CLI and the MCP tools call these functions and return their envelopes."""
+
+import json
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+
+from osrs_lookup.errors import (
+    BucketUnavailableError,
+    GatewayError,
+    UpstreamError,
+    UsageError,
+)
+from osrs_lookup.models import Envelope, Meta
+from osrs_lookup.service import FetchResult, Gateway
+from osrs_lookup.sources import PRICES_API, TTL_SECONDS, WIKI_API, cache_key
+from osrs_lookup.sources import bucket as bucket_source
+from osrs_lookup.sources import mediawiki as wiki
+from osrs_lookup.sources import prices as prices_source
+
+DEFAULT_SEARCH_LIMIT = 10
+DEFAULT_CATEGORY_LIMIT = 50
+
+
+@dataclass
+class Tally:
+    """Meta for one lookup, which may have combined several cached or fetched parts."""
+
+    upstream_requests: int = 0
+    cached: bool = True
+    stale: bool = False
+    degraded: bool = False
+    newest: datetime | None = None
+
+    def add(self, result: FetchResult) -> None:
+        meta = result.meta
+        self.upstream_requests += meta.upstream_requests
+        self.cached = self.cached and meta.cached
+        self.stale = self.stale or meta.stale
+        if meta.fetched_at is not None and (self.newest is None or meta.fetched_at > self.newest):
+            self.newest = meta.fetched_at
+
+    def meta(self) -> Meta:
+        return Meta(
+            cached=self.cached,
+            fetched_at=self.newest,
+            upstream_requests=self.upstream_requests,
+            stale=self.stale,
+            degraded=self.degraded,
+        )
+
+
+def _unique(values: Iterable[str]) -> list[str]:
+    """Strip each value, drop the ones left empty, and keep first-seen order."""
+    seen: dict[str, None] = {}
+    for value in values:
+        stripped = value.strip()
+        if stripped:
+            seen.setdefault(stripped, None)
+    return list(seen)
+
+
+def _chunks(values: list[str], size: int) -> list[list[str]]:
+    return [values[start : start + size] for start in range(0, len(values), size)]
+
+
+def _require(condition: object, message: str) -> None:
+    if not condition:
+        raise UsageError(message)
+
+
+# -- prices ---------------------------------------------------------------------
+
+
+def prices(
+    gateway: Gateway,
+    endpoint: str,
+    *,
+    ids: Sequence[int] = (),
+    names: Sequence[str] = (),
+    refresh: bool = False,
+) -> Envelope:
+    if endpoint not in prices_source.ENDPOINTS:
+        raise UsageError(
+            f"unknown prices endpoint {endpoint!r}: use one of "
+            + ", ".join(prices_source.ENDPOINTS)
+        )
+    ids = sorted({int(value) for value in ids})
+    names = _unique(names)
+    tally = Tally()
+    mapping = _mapping(
+        gateway, refresh, tally, needed=bool(names) or endpoint == prices_source.MAPPING
+    )
+    if mapping is None:  # an id-only lookup does not spend a request on the item names
+        mapping = []
+
+    if endpoint == prices_source.MAPPING:
+        records = [record for record in mapping if _mapping_record_matches(record, ids, names)]
+        data = {"endpoint": endpoint, "items": records}
+        if names:
+            known = {str(record["name"]).casefold() for record in mapping}
+            unresolved = [name for name in names if name.casefold() not in known]
+            if unresolved:
+                data["unresolved_names"] = unresolved
+                suggestions = prices_source.suggest(mapping, unresolved)
+                if suggestions:
+                    data["name_suggestions"] = suggestions
+        return Envelope.success(data, tally.meta())
+
+    by_id = {int(record["id"]): record for record in mapping}
+    wanted: set[int] | None = set(ids) or None
+    unresolved: list[str] = []
+    if names:
+        name_ids, unresolved = prices_source.resolve(mapping, names)
+        wanted = (wanted or set()) | set(name_ids)
+
+    result = gateway.fetch(
+        f"prices:{endpoint}",
+        f"{PRICES_API}/{endpoint}",
+        ttl_seconds=TTL_SECONDS[prices_source.ENDPOINT_TTLS[endpoint]],
+        refresh=refresh,
+        validate=prices_source.check_snapshot,
+    )
+    tally.add(result)
+    items = []
+    for key, quote in result.data["data"].items():
+        item_id = int(key)
+        if wanted is not None and item_id not in wanted:
+            continue
+        record = by_id.get(item_id, {})
+        items.append(
+            {
+                "id": item_id,
+                "name": record.get("name"),
+                "members": record.get("members"),
+                **quote,
+            }
+        )
+    data = {"endpoint": endpoint, "items": items}
+    if unresolved:
+        data["unresolved_names"] = unresolved
+        suggestions = prices_source.suggest(mapping, unresolved)
+        if suggestions:
+            data["name_suggestions"] = suggestions
+    return Envelope.success(data, tally.meta())
+
+
+def _mapping(gateway: Gateway, refresh: bool, tally: Tally, *, needed: bool) -> list[dict] | None:
+    """The item mapping, fetched only when the lookup needs it or it is already cached."""
+    cached = gateway.cache.get("prices:mapping")
+    now = gateway._clock()
+    if not needed and not refresh and (cached is None or cached.seconds_remaining(now=now) <= 0):
+        return None
+    result = gateway.fetch(
+        "prices:mapping",
+        f"{PRICES_API}/{prices_source.MAPPING}",
+        ttl_seconds=TTL_SECONDS["prices_mapping"],
+        refresh=refresh,
+        validate=prices_source.check_mapping,
+    )
+    tally.add(result)
+    return result.data
+
+
+def _mapping_record_matches(record: dict, ids: list[int], names: list[str]) -> bool:
+    if ids and int(record["id"]) not in ids:
+        return False
+    if names and str(record["name"]).casefold() not in {n.casefold() for n in names}:
+        return False
+    return True
+
+
+# -- search and categories -------------------------------------------------------
+
+
+def search(
+    gateway: Gateway, query: str, *, limit: int = DEFAULT_SEARCH_LIMIT, refresh: bool = False
+) -> Envelope:
+    _require(query.strip(), "a search needs a query")
+    _require(1 <= limit <= wiki.MAX_LIMIT, f"--limit must be between 1 and {wiki.MAX_LIMIT}")
+    result = gateway.fetch(
+        cache_key("search", query, limit),
+        WIKI_API,
+        ttl_seconds=TTL_SECONDS["search"],
+        params=wiki.search_params(query, limit),
+        mediawiki=True,
+        refresh=refresh,
+        validate=wiki.check_media_response,
+    )
+    tally = Tally()
+    tally.add(result)
+    hits, total = wiki.clean_search_results(result.data)
+    return Envelope.success({"query": query, "total_hits": total, "results": hits}, tally.meta())
+
+
+def category(
+    gateway: Gateway, name: str, *, limit: int = DEFAULT_CATEGORY_LIMIT, refresh: bool = False
+) -> Envelope:
+    _require(name.strip(), "a category lookup needs a name")
+    _require(1 <= limit <= wiki.MAX_LIMIT, f"--limit must be between 1 and {wiki.MAX_LIMIT}")
+    params = wiki.category_params(name.strip(), limit)
+    result = gateway.fetch(
+        cache_key("category", params),
+        WIKI_API,
+        ttl_seconds=TTL_SECONDS["category"],
+        params=params,
+        mediawiki=True,
+        refresh=refresh,
+        validate=wiki.check_media_response,
+    )
+    tally = Tally()
+    tally.add(result)
+    members = [
+        {"pageid": member.get("pageid"), "ns": member.get("ns"), "title": member.get("title")}
+        for member in result.data.get("query", {}).get("categorymembers", [])
+    ]
+    data = {
+        "category": params["cmtitle"],
+        "members": members,
+        "more_pages": "continue" in result.data,
+    }
+    return Envelope.success(data, tally.meta())
+
+
+# -- pages -----------------------------------------------------------------------
+
+
+def page(
+    gateway: Gateway,
+    titles: Sequence[str],
+    *,
+    wikitext: bool = False,
+    intro: bool = False,
+    sections: bool = False,
+    section: int | None = None,
+    imageinfo: bool = False,
+    refresh: bool = False,
+) -> Envelope:
+    cleaned = _unique(titles)
+    _require(cleaned, "a page lookup needs at least one title")
+    tally = Tally()
+
+    if sections or section is not None:
+        _require(
+            len(cleaned) == 1,
+            "--sections and --section take one title at a time",
+        )
+        title = cleaned[0]
+        if sections:
+            return _sections(gateway, title, tally, refresh)
+        _require(section >= 0, "--section must be 0 or greater")
+        return _section(gateway, title, section, tally, refresh)
+
+    records: list[dict] = []
+    for chunk in _chunks(cleaned, wiki.MAX_TITLES_PER_QUERY):
+        result = gateway.fetch(
+            cache_key("page", wikitext, intro, imageinfo, *sorted(chunk)),
+            WIKI_API,
+            ttl_seconds=TTL_SECONDS["page"],
+            params=wiki.page_params(chunk, wikitext=wikitext, intro=intro, imageinfo=imageinfo),
+            mediawiki=True,
+            refresh=refresh,
+            validate=wiki.check_media_response,
+        )
+        tally.add(result)
+        found, _ = wiki.extract_pages(result.data)
+        records.extend(found)
+    return Envelope.success({"pages": records}, tally.meta())
+
+
+def _sections(gateway: Gateway, title: str, tally: Tally, refresh: bool) -> Envelope:
+    result = gateway.fetch(
+        cache_key("page:sections", title),
+        WIKI_API,
+        ttl_seconds=TTL_SECONDS["page"],
+        params=wiki.sections_params(title),
+        mediawiki=True,
+        refresh=refresh,
+        validate=wiki.check_media_response,
+    )
+    tally.add(result)
+    parsed = result.data.get("parse", {})
+    sections = [
+        {
+            "index": item.get("index"),
+            "line": item.get("line"),
+            "level": item.get("level"),
+            "from_title": item.get("fromtitle"),
+        }
+        for item in parsed.get("sections", [])
+    ]
+    data = {
+        "page": parsed.get("title", title),
+        "pageid": parsed.get("pageid"),
+        "sections": sections,
+    }
+    return Envelope.success(data, tally.meta())
+
+
+def _section(gateway: Gateway, title: str, section: int, tally: Tally, refresh: bool) -> Envelope:
+    result = gateway.fetch(
+        cache_key("page:section", title, section),
+        WIKI_API,
+        ttl_seconds=TTL_SECONDS["page"],
+        params=wiki.section_params(title, section),
+        mediawiki=True,
+        refresh=refresh,
+        validate=wiki.check_media_response,
+    )
+    tally.add(result)
+    parsed = result.data.get("parse", {})
+    data = {
+        "page": parsed.get("title", title),
+        "section": section,
+        "wikitext": parsed.get("wikitext"),
+    }
+    return Envelope.success(data, tally.meta())
+
+
+# -- structured tables ------------------------------------------------------------
+
+
+def bucket(
+    gateway: Gateway,
+    *,
+    query: str | None = None,
+    table: str | None = None,
+    select: Sequence[str] = (),
+    where: Sequence[str] = (),
+    category: str | None = None,
+    join: Sequence[str] = (),
+    order_by: str | None = None,
+    limit: int | None = None,
+    offset: int | None = None,
+    list_tables: bool = False,
+    describe: str | None = None,
+    refresh: bool = False,
+) -> Envelope:
+    if list_tables:
+        return _tables(gateway, refresh)
+    if describe is not None:
+        return _schema(gateway, describe, refresh)
+    _require(
+        not (query is not None and table is not None),
+        "pass a raw query with --query, or structured flags, not both",
+    )
+    lua = (
+        query.strip()
+        if query is not None
+        else _structured_query(table, select, where, category, join, order_by, limit, offset)
+    )
+    _require(lua.endswith(".run()"), "a Bucket query must end with .run()")
+
+    sent_before = gateway.client.requests_sent
+    try:
+        result = gateway.fetch(
+            cache_key("bucket", lua),
+            WIKI_API,
+            ttl_seconds=TTL_SECONDS["bucket"],
+            params={"action": "bucket", "format": "json", "query": lua},
+            mediawiki=True,
+            refresh=refresh,
+            validate=_reject_bucket_error,
+        )
+    except (BucketUnavailableError, UpstreamError) as first_failure:
+        # A rate limit or a spent budget is not a fallback trigger: it must stop the caller.
+        page_title = bucket_source.page_name_in_query(lua)
+        if page_title is None:
+            raise BucketUnavailableError(
+                f"the structured table API could not answer: {first_failure.message}",
+                recovery="Retry later, or use the page command for the raw wiki page. "
+                "The structured table API is best effort.",
+            ) from first_failure
+        failed_requests = gateway.client.requests_sent - sent_before
+        return _degraded(gateway, lua, page_title, refresh, first_failure, failed_requests)
+
+    tally = Tally()
+    tally.add(result)
+    return Envelope.success({"query": lua, "rows": bucket_source.rows(result.data)}, tally.meta())
+
+
+def _structured_query(
+    table: str | None,
+    select: Sequence[str],
+    where: Sequence[str],
+    category: str | None,
+    join: Sequence[str],
+    order_by: str | None,
+    limit: int | None,
+    offset: int | None,
+) -> str:
+    _require(table is not None, "a structured query needs --from with a table name")
+    return bucket_source.build_query(
+        table=table,
+        select=tuple(field for entry in select for field in entry.split(",") if field.strip()),
+        wheres=tuple(where),
+        category=category,
+        joins=tuple(join),
+        order_by=order_by,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def _reject_bucket_error(data: object) -> None:
+    if bucket_source.is_error(data):
+        raise BucketUnavailableError(bucket_source.error_message(data))
+
+
+def _degraded(
+    gateway: Gateway,
+    lua: str,
+    page_title: str,
+    refresh: bool,
+    failure: GatewayError,
+    failed_requests: int,
+) -> Envelope:
+    """Answer from the raw page when the structured source failed for a single-page lookup.
+
+    ``failed_requests`` is what the failed attempt cost, so the answer reports everything it
+    spent on the upstream.
+    """
+    try:
+        envelope = page(gateway, [page_title], wikitext=True, refresh=refresh)
+    except GatewayError as fallback_failure:
+        raise BucketUnavailableError(
+            f"the structured table API could not answer ({failure.message}), and the "
+            f"wiki page could not be fetched either ({fallback_failure.message})",
+            recovery="Retry later. The structured table API is best effort.",
+        ) from fallback_failure
+    data = {
+        "query": lua,
+        "rows": [],
+        "fallback": "page",
+        "reason": failure.message,
+        "page": envelope.data["pages"][0] if envelope.data["pages"] else None,
+    }
+    meta = envelope.meta
+    meta.degraded = True
+    meta.upstream_requests += failed_requests
+    return Envelope.success(data, meta)
+
+
+def _tables(gateway: Gateway, refresh: bool) -> Envelope:
+    result = gateway.fetch(
+        "bucket:tables",
+        WIKI_API,
+        ttl_seconds=TTL_SECONDS["bucket_tables"],
+        params=wiki.table_list_params(),
+        mediawiki=True,
+        refresh=refresh,
+        validate=wiki.check_media_response,
+    )
+    listed = result.data.get("query", {}).get("allpages", [])
+    tables = [
+        {"name": wiki.title_to_table(entry["title"]), "title": entry["title"]}
+        for entry in listed
+        if isinstance(entry, dict) and "title" in entry
+    ]
+    tally = Tally()
+    tally.add(result)
+    return Envelope.success({"tables": tables}, tally.meta())
+
+
+def _schema(gateway: Gateway, table: str, refresh: bool) -> Envelope:
+    name = table.strip().lower()
+    _require(bool(bucket_source.IDENTIFIER.match(name)), f"not a table name: {table!r}")
+    title = wiki.table_to_title(name)
+    result = gateway.fetch(
+        cache_key("bucket:schema", name),
+        WIKI_API,
+        ttl_seconds=TTL_SECONDS["bucket_schema"],
+        params=wiki.schema_params(title),
+        mediawiki=True,
+        refresh=refresh,
+        validate=wiki.check_media_response,
+    )
+    pages = result.data.get("query", {}).get("pages", [])
+    page_record = pages[0] if pages and isinstance(pages[0], dict) else {}
+    revisions = page_record.get("revisions") or []
+    content = (
+        revisions[0].get("slots", {}).get("main", {}).get("content")
+        if revisions and isinstance(revisions[0], dict)
+        else None
+    )
+    _require(
+        content is not None and not page_record.get("missing"),
+        f"no table named {name!r}: run bucket --list for the table names",
+    )
+    try:
+        fields = json.loads(content)
+    except ValueError:
+        fields = None
+    data = {"table": name, "title": title}
+    if isinstance(fields, dict):
+        data["fields"] = fields
+    else:
+        data["schema_text"] = content
+    tally = Tally()
+    tally.add(result)
+    return Envelope.success(data, tally.meta())
+
+
+# -- cache -------------------------------------------------------------------------
+
+
+def cache_stats(gateway: Gateway) -> Envelope:
+    stats = gateway.cache.stats()
+    budget = gateway.gate.status()
+    data = {
+        "cache": {
+            "path": str(gateway.cache.path),
+            "entries": stats.content_entries,
+            "fresh": stats.fresh_entries,
+            "expired": stats.expired_entries,
+            "hits": stats.hits,
+            "misses": stats.misses,
+            "stale_served": stats.stale_served,
+            "hit_rate": stats.hit_rate,
+            "oldest_fetched_at": stats.oldest_fetched_at,
+            "newest_fetched_at": stats.newest_fetched_at,
+            "size_bytes": stats.db_size_bytes,
+        },
+        "budget": {
+            "used": budget.used,
+            "limit": budget.limit,
+            "remaining": budget.remaining,
+            "window_seconds": budget.window_seconds,
+            "window_reset_at": budget.window_reset_at,
+            "upstream_requests_total": budget.upstream_requests_total,
+        },
+    }
+    return Envelope.success(data, Meta(cached=True))
+
+
+def cache_inspect(gateway: Gateway, key: str) -> Envelope:
+    entry = gateway.cache.get(key)
+    if entry is None:
+        raise UsageError(f"no cache entry named {key!r}")
+    data = {
+        "key": entry.key,
+        "url": entry.url,
+        "fetched_at": entry.fetched_at,
+        "ttl_seconds": entry.ttl_seconds,
+        "seconds_remaining": entry.seconds_remaining(),
+        "fresh": entry.seconds_remaining() > 0,
+        "etag": entry.etag,
+        "last_modified": entry.last_modified,
+        "body": entry.body,
+    }
+    return Envelope.success(data, Meta(cached=True))
+
+
+def cache_clear(gateway: Gateway, older_than: str | None = None) -> Envelope:
+    seconds = parse_duration(older_than) if older_than else None
+    removed = gateway.cache.clear(older_than_seconds=seconds)
+    return Envelope.success({"removed": removed}, Meta(cached=True))
+
+
+def parse_duration(text: str) -> int:
+    """``12h``, ``30m``, ``7d`` or ``90s`` to seconds."""
+    units = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+    suffix = text[-1].lower() if text else ""
+    number = text[:-1] if suffix in units else text
+    if suffix and suffix not in units:
+        raise UsageError(f"cannot read the duration {text!r}: use a number with s, m, h, d or w")
+    if not number.isdigit():
+        raise UsageError(f"cannot read the duration {text!r}: use a number with s, m, h, d or w")
+    return int(number) * units[suffix or "s"]
+
+
+__all__ = [
+    "DEFAULT_CATEGORY_LIMIT",
+    "DEFAULT_SEARCH_LIMIT",
+    "Tally",
+    "bucket",
+    "cache_clear",
+    "cache_inspect",
+    "cache_stats",
+    "category",
+    "page",
+    "parse_duration",
+    "prices",
+    "search",
+]

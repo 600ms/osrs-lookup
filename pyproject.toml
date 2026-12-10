@@ -1,0 +1,59 @@
+[project]
+name = "osrs-lookup"
+version = "0.1.0"
+description = "Cached, rate-limited lookup gateway for OSRS wiki and Grand Exchange data"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT-0"
+license-files = ["LICENSE"]
+dependencies = [
+    "httpx2>=2.10.0",
+    "mcp>=2.3.0,<3",
+    "pydantic>=2.12.0",
+    "typer>=0.20.0",
+]
+
+[project.scripts]
+osrs-lookup = "osrs_lookup.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/600ms/osrs-lookup"
+
+[dependency-groups]
+dev = [
+    "pre-commit>=3.5.0",
+    "pytest>=8.0.0",
+    "pyyaml>=6.0",
+    "ruff>=0.6.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.27.0,<2"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+package = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/osrs_lookup"]
+
+# The repository keeps one copy of the skill; the wheel carries it inside the package.
+[tool.hatch.build.targets.wheel.force-include]
+"skills/osrs-wiki-lookup/SKILL.md" = "osrs_lookup/skills/osrs-wiki-lookup/SKILL.md"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "skills", "tests", "docs", "README.md", "AGENTS.md", "pyproject.toml", "LICENSE"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# Typer's idiom declares arguments as default values (typer.Option(...), typer.Argument(...)).
+"src/osrs_lookup/cli.py" = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

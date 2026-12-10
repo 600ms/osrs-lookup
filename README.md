@@ -1,0 +1,127 @@
+# osrs-lookup
+
+A local lookup gateway for Old School RuneScape (OSRS) data. It answers questions about Grand Exchange prices, wiki page text and structured wiki tables through the wiki's structured APIs, and it enforces good manners toward those APIs in code rather than in prompts.
+
+Every lookup goes through one client that sends an honest contact `User-Agent`, serves answers from a persistent cache, spaces requests at least a second apart across every process on the machine, and stops after a fixed number of uncached requests per rolling window. An agent cannot skip any of these steps, and the cache and the request history can be inspected at any time.
+
+## Why
+
+Agents and the scripts they write often fetch wiki pages repeatedly, in parallel, with no caching and with a library's default `User-Agent`. That puts avoidable load on a community-run wiki. Prompt instructions alone do not prevent it. A tool boundary does.
+
+## Quick start
+
+### 1. Install
+
+Install the release with [`uv`](https://docs.astral.sh/uv/), pinned to a tag:
+
+```bash
+uv tool install git+https://github.com/600ms/osrs-lookup@v0.1.0
+```
+
+This installs the `osrs-lookup` command. `uv` provisions a suitable Python (3.11 or newer) when none is present. Pin a tag: an unpinned install tracks the default branch and drifts. For work on the code itself, install from a checkout with `uv tool install -e .` instead (see Development).
+
+### 2. Set a contact, then connect the MCP server
+
+The tool refuses to contact the wiki until a contact address is configured. Set the `OSRS_LOOKUP_CONTACT` environment variable, or the `contact` key in the user config file ([docs/configuration.md](docs/configuration.md) gives the file location for each operating system and every setting). Then register the stdio server with your host. A common configuration shape:
+
+```json
+{
+  "mcpServers": {
+    "osrs-lookup": {
+      "command": "osrs-lookup",
+      "args": ["mcp"],
+      "env": { "OSRS_LOOKUP_CONTACT": "you@example.com" }
+    }
+  }
+}
+```
+
+If the file that holds this snippet is committed to a repository, leave the `env` block out
+and set `contact` in the user config file instead, so no address is committed.
+
+The server exits at startup when no contact is configured.
+
+### 3. Install the companion skill (optional)
+
+With a host installer:
+
+```bash
+gh skill install 600ms/osrs-lookup osrs-wiki-lookup   # GitHub CLI
+npx skills add 600ms/osrs-lookup                      # skills CLI
+openclaw skills install git:600ms/osrs-lookup         # openclaw skills
+```
+
+or copy the canonical text by hand into your host's skills directory:
+
+```bash
+osrs-lookup skill > <skills-directory>/osrs-wiki-lookup/SKILL.md
+osrs-lookup skill --check <skills-directory>/osrs-wiki-lookup/SKILL.md
+```
+
+The MCP server gives an agent the lookup tools; the skill teaches it when to reach for them and how to use them politely. The tools work without the skill, and the skill is what keeps a first session inside one request budget.
+
+## Commands
+
+| Command | Returns |
+| --- | --- |
+| `osrs-lookup prices <endpoint>` | Grand Exchange data: `mapping`, `latest`, `5m`, `1h` |
+| `osrs-lookup search <query>` | Wiki page titles matching a search |
+| `osrs-lookup category <name>` | Pages in a wiki category |
+| `osrs-lookup page <title...>` | Page extracts, wikitext, sections or image metadata, fetched in batches |
+| `osrs-lookup bucket ...` | Structured wiki tables, through a query or structured flags |
+| `osrs-lookup cache stats` | Hit rate, entry counts, upstream request totals, budget remaining |
+| `osrs-lookup cache inspect <key>` | One cache entry |
+| `osrs-lookup cache clear` | Removes cached content (never the limiter or budget state) |
+| `osrs-lookup skill` | Prints the companion skill text |
+| `osrs-lookup skill --check <path>` | Compares a placed skill copy with the canonical text |
+
+Every command accepts `--json` for a stable JSON result and prints readable text otherwise. Run `osrs-lookup <command> --help` for all options.
+
+## Results and exit codes
+
+`--json` output is one envelope with the same shape for every command, including errors: `schema_version`, `ok`, `data`, `error` and `meta`. [docs/design.md](docs/design.md) defines it.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `2` | Usage or configuration error, including a missing or invalid contact |
+| `3` | Rate limited by the upstream. Terminal: do not retry |
+| `4` | Request budget exhausted. Terminal until the window resets |
+| `5` | Upstream error |
+| `6` | Structured table lookup unavailable |
+
+## Cache and request budget
+
+Answers are cached in a SQLite file per operating system, with a lifetime suited to each data source. A repeat lookup costs no upstream request. Uncached lookups are limited to 20 upstream requests in any rolling 15 minute window by default. When the budget is spent the tool says when the window resets and keeps serving cached answers. `osrs-lookup cache stats` shows both.
+
+## MCP server
+
+The same lookups are available as MCP tools over stdio, launched by the command `osrs-lookup mcp` (the JSON snippet in Quick start registers it). Each tool returns the result envelope in `structuredContent` and a readable summary in `content`, and declares itself read-only. `cache clear` is deliberately not an MCP tool. The server exits at startup if no contact is configured.
+
+## Skill
+
+The companion skill [`skills/osrs-wiki-lookup/SKILL.md`](skills/osrs-wiki-lookup/SKILL.md) teaches agents when and how to call the tool. It is plain Markdown. Quick start lists the installers; `osrs-lookup skill` prints the canonical text and `osrs-lookup skill --check <path>` compares a placed copy without writing to it. The built package carries the skill, so both commands work from any install.
+
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [docs/design.md](docs/design.md) | Architecture, the etiquette contract, commands, results and tests |
+| [docs/configuration.md](docs/configuration.md) | Contact, settings, cache location and precedence |
+| [docs/blessed-client.md](docs/blessed-client.md) | Using the lookups from your own scripts and bots |
+| [docs/etiquette.md](docs/etiquette.md) | API etiquette, standalone for other tool authors |
+
+## Development
+
+```bash
+uv tool install -e .           # install from the checkout, editable
+uv sync                        # install with the dev group
+uv run pytest                  # test suite
+uv run ruff check .            # lint
+uv run ruff format .           # format
+uv run pre-commit run --all-files
+```
+
+## License
+
+MIT-0 (no attribution required). See [LICENSE](LICENSE).

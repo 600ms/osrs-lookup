@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history, so the message scan can see every commit of a change.
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Formatting
+        run: uv run ruff format --check .
+
+      - name: Tests
+        env:
+          # Not a default runner variable: the scan reads it to see every pushed commit.
+          GITHUB_BEFORE: ${{ github.event.before }}
+        run: uv run pytest
+
+      - name: Build distributions
+        run: uv build
+
+      - name: Wheel smoke check
+        shell: bash
+        run: |
+          uv venv "$RUNNER_TEMP/smoke"
+          if [ -x "$RUNNER_TEMP/smoke/bin/python" ]; then
+            py="$RUNNER_TEMP/smoke/bin/python"
+            cli="$RUNNER_TEMP/smoke/bin/osrs-lookup"
+          else
+            py="$RUNNER_TEMP/smoke/Scripts/python.exe"
+            cli="$RUNNER_TEMP/smoke/Scripts/osrs-lookup.exe"
+          fi
+          uv pip install --python "$py" dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$cli" skill > skill-printed.md
+          "$cli" skill --check skill-printed.md
