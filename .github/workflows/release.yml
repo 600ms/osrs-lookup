@@ -1,0 +1,104 @@
+name: Publish release
+run-name: Publish ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Stable version tag to publish, for example v0.1.2"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate branch and tag
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Run this workflow from main." >&2
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Enter a stable version tag such as v0.1.2." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Check version and run tests
+        run: |
+          uv sync --locked
+          version="$(uv run --locked python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "The package version at the selected commit is $version, not ${RELEASE_TAG#v}." >&2
+            exit 1
+          fi
+          uv run --locked pytest
+      - name: Build and check the packaged skill
+        run: |
+          uv build
+          version="${RELEASE_TAG#v}"
+          wheel="dist/osrs_lookup-$version-py3-none-any.whl"
+          test -s "dist/osrs_lookup-$version.tar.gz"
+          uv venv "$RUNNER_TEMP/release-smoke"
+          uv pip install --python "$RUNNER_TEMP/release-smoke/bin/python" "$wheel"
+          "$RUNNER_TEMP/release-smoke/bin/osrs-lookup" skill --check skills/osrs-wiki-lookup/SKILL.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-distributions
+          path: |
+            dist/osrs_lookup-*.whl
+            dist/osrs_lookup-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-distributions
+          path: dist
+      - name: Tag and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          wheel="dist/osrs_lookup-$version-py3-none-any.whl"
+          sdist="dist/osrs_lookup-$version.tar.gz"
+          test -s "$wheel"
+          test -s "$sdist"
+
+          ref="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" \
+            --jq ".[] | select(.ref == \"refs/tags/$RELEASE_TAG\") | .object.type + \" \" + .object.sha")"
+          if [[ -z "$ref" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$GITHUB_SHA" --silent
+          elif [[ "$ref" != "commit $GITHUB_SHA" ]]; then
+            echo "Tag $RELEASE_TAG exists and does not point directly to this run's commit." >&2
+            exit 1
+          fi
+
+          gh release create "$RELEASE_TAG" "$wheel" "$sdist" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$RELEASE_TAG" --generate-notes

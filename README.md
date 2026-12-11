@@ -18,7 +18,10 @@ Install the release with [`uv`](https://docs.astral.sh/uv/), pinned to a tag:
 uv tool install git+https://github.com/600ms/osrs-lookup@v0.1.1
 ```
 
-This installs the `osrs-lookup` command. `uv` provisions a suitable Python (3.11 or newer) when none is present. Pin a tag: an unpinned install tracks the default branch and drifts. For work on the code itself, install from a checkout with `uv tool install -e .` instead (see Development).
+This installs the `osrs-lookup` command. `uv` provisions a suitable Python (3.11 or newer) when none is present. Pin a tag: an unpinned Git install follows the default branch. For work on the code itself, use the [checkout's project environment](#development) without replacing the installed release.
+
+Already installed? See [Upgrading osrs-lookup](docs/upgrading.md) to move to a
+new release and refresh your agent's skill and MCP connection.
 
 ### 2. Set a contact, then connect the MCP server
 
@@ -123,19 +126,33 @@ The companion skill [`skills/osrs-wiki-lookup/SKILL.md`](skills/osrs-wiki-lookup
 | --- | --- |
 | [docs/design.md](docs/design.md) | Architecture, the etiquette contract, commands, results and tests |
 | [docs/configuration.md](docs/configuration.md) | Contact, settings, cache location and precedence |
+| [docs/upgrading.md](docs/upgrading.md) | Updating the installed command, companion skill and MCP server |
 | [docs/blessed-client.md](docs/blessed-client.md) | Using the lookups from your own scripts and bots |
 | [docs/etiquette.md](docs/etiquette.md) | API etiquette, standalone for other tool authors |
 
 ## Development
 
 ```bash
-uv tool install -e .           # install from the checkout, editable
-uv sync                        # install with the dev group
+uv sync --locked               # install into the checkout's environment
+uv run osrs-lookup --help      # run the checkout's command
 uv run pytest                  # test suite
 uv run ruff check .            # lint
 uv run ruff format .           # format
 uv run pre-commit run --all-files
 ```
+
+Use `uv tool install -e .` only if you want the live checkout on PATH in place
+of the pinned release. To switch back, [install the release tag again](docs/upgrading.md#1-update-the-command).
+
+## Publishing a release
+
+After the version bump is merged, open **Actions → Publish release → Run workflow**,
+select `main`, and enter the matching tag (for example `v0.1.2`). The workflow tests
+that commit, builds the wheel and source archive, then tags the commit and publishes
+both archives on GitHub. Merging a pull request does not publish a release.
+
+If publishing stops partway through, check for an existing draft release before
+rerunning. The workflow will not move an existing tag to a different commit.
 
 ## License
 
