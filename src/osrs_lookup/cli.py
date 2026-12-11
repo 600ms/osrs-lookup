@@ -28,7 +28,7 @@ app = typer.Typer(
     add_completion=False,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
-cache = typer.Typer(help="Inspect and clear the local cache.", no_args_is_help=True)
+cache = typer.Typer(help="Find, inspect and clear cached responses.", no_args_is_help=True)
 app.add_typer(cache, name="cache")
 
 
@@ -101,7 +101,7 @@ def emit(envelope: Envelope, as_json: bool, renderer: Renderer) -> int:
         if error.recovery:
             print(f"Recovery: {error.recovery}", file=sys.stderr)
         if error.reset_at:
-            print(f"Budget window resets at: {error.reset_at}", file=sys.stderr)
+            print(render.next_budget_slot(error.reset_at), file=sys.stderr)
     return EXIT_OK if envelope.ok else EXIT_CODES.get(envelope.error.code, EXIT_UPSTREAM_ERROR)
 
 
@@ -342,6 +342,26 @@ def cache_inspect(
         Call(json_output, False, None),
         lambda g: lookups.cache_inspect(g, key),
         render.cache_inspect,
+    )
+
+
+@cache.command("find")
+def cache_find(
+    title: str = typer.Argument(..., help="Wiki page title or title fragment."),
+    limit: int = typer.Option(
+        lookups.DEFAULT_CACHE_FIND_LIMIT,
+        "--limit",
+        min=1,
+        max=lookups.MAX_CACHE_FIND_LIMIT,
+        help="Maximum number of matching cached responses.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print a JSON envelope."),
+) -> None:
+    """Find cached page responses by title without contacting the wiki."""
+    run(
+        Call(json_output, False, None),
+        lambda g: lookups.cache_find(g, title, limit),
+        render.cache_find,
     )
 
 

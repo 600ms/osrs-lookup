@@ -17,6 +17,7 @@ from osrs_lookup.errors import (
 )
 from osrs_lookup.lookups import (
     cache_clear,
+    cache_find,
     cache_inspect,
     cache_stats,
     category,
@@ -25,8 +26,8 @@ from osrs_lookup.lookups import (
     prices,
     search,
 )
-from osrs_lookup.models import Envelope
-from osrs_lookup.sources import cache_key
+from osrs_lookup.models import Envelope, iso_utc
+from osrs_lookup.sources import TTL_SECONDS, cache_key
 from tests.conftest import Clock
 from tests.shapes import (
     ABYSSAL_WHIP,
@@ -513,6 +514,29 @@ def test_the_mapping_endpoint_filters_by_name_ignoring_case(make_routed) -> None
     assert [record["id"] for record in result.data["items"]] == [LOBSTER]
 
 
+@pytest.mark.parametrize("endpoint", ["latest", "5m", "1h"])
+def test_mapping_and_snapshot_union_the_id_and_name_filters(make_routed, endpoint) -> None:
+    gateway, router, _ = make_routed()
+    router.on("/mapping", MAPPING)
+    router.on(f"/{endpoint}", LATEST)
+    filters = {"ids": [LOBSTER], "names": ["abyssal WHIP"]}
+
+    for mode in ("mapping", endpoint):
+        result = prices(gateway, mode, **filters)
+        assert {record["id"] for record in result.data["items"]} == {LOBSTER, ABYSSAL_WHIP}
+
+
+def test_mapping_keeps_matching_ids_when_a_name_is_unresolved(make_routed) -> None:
+    gateway, router, _ = make_routed()
+    router.on("/mapping", MAPPING)
+
+    result = prices(gateway, "mapping", ids=[ABYSSAL_WHIP], names=["Lobst"])
+    assert [record["id"] for record in result.data["items"]] == [ABYSSAL_WHIP]
+    assert result.data["unresolved_names"] == ["Lobst"]
+    assert result.data["name_suggestions"] == {"Lobst": ["Lobster"]}
+    assert len(router.requests) == 1
+
+
 def test_an_unknown_prices_endpoint_raises_usage_error(make_routed) -> None:
     gateway, _, _ = make_routed()
 
@@ -691,6 +715,69 @@ def test_cache_stats_reports_the_cache_and_budget_dictionaries_with_the_budget_u
     }
     assert result.data["budget"]["used"] == gateway.gate.status().used == 1
     assert result.data["budget"]["used"] == len(router.requests)
+
+
+def test_cache_find_locates_old_batched_responses_by_requested_or_resolved_title(
+    make_routed,
+) -> None:
+    gateway, router, clock = make_routed(max_requests=1)
+    router.on(
+        "extracts",
+        pages(
+            wiki_page("Abyssal whip", extract="An old extract"),
+            wiki_page("Raw lobster", extract="Another page"),
+            redirects=[{"from": "Whip alias", "to": "Abyssal whip"}],
+        ),
+    )
+    fetched_at = iso_utc(clock())
+    page(gateway, ["Whip alias", "Raw lobster"], intro=True)
+    with pytest.raises(BudgetExhaustedError):
+        page(gateway, ["Abyssal whip"], intro=True)
+
+    result = cache_find(gateway, "ABYSSAL_whip")
+    entry = result.data["entries"][0]
+    assert entry == {
+        "key": cache_key("page", False, True, False, "Raw lobster", "Whip alias"),
+        "titles": ["Abyssal whip"],
+        "mode": "intro",
+        "fetched_at": fetched_at,
+        "fresh": True,
+    }
+    assert result.meta.cached and result.meta.upstream_requests == 0
+    assert cache_find(gateway, "alias").data["entries"][0]["key"] == entry["key"]
+    assert cache_find(gateway, "missing title").data["entries"] == []
+
+    clock.advance(TTL_SECONDS["page"])
+    assert cache_find(gateway, "abyssal whip").data["entries"][0]["fresh"] is False
+    inspected = cache_inspect(gateway, entry["key"])
+    assert inspected.data["fresh"] is False
+    assert inspected.data["body"]["query"]["pages"][0]["extract"] == "An old extract"
+    assert len(router.requests) == 1
+
+
+def test_cache_find_limits_responses_newest_first_and_excludes_non_page_entries(
+    make_routed,
+) -> None:
+    gateway, router, clock = make_routed()
+    router.on("extracts", pages(wiki_page("Lobster")))
+    router.on("action=parse", parsed("Lobster", wikitext="Food"))
+    router.on("list=search", search_result(hit("Lobster")))
+    page(gateway, ["Lobster"])
+    clock.advance(2)
+    page(gateway, ["Lobster"], section=2)
+    search(gateway, "Lobster")
+    sent = len(router.requests)
+
+    limited = cache_find(gateway, "Lobster", limit=1).data["entries"]
+    assert len(limited) == 1
+    assert limited[0]["key"] == cache_key("page:section", "Lobster", 2)
+    assert limited[0]["mode"] == "section"
+    assert limited[0]["section"] == "2"
+    assert [entry["mode"] for entry in cache_find(gateway, "Lobster").data["entries"]] == [
+        "section",
+        "extract",
+    ]
+    assert len(router.requests) == sent
 
 
 def test_cache_inspect_for_an_unknown_key_raises_usage_error(make_routed) -> None:

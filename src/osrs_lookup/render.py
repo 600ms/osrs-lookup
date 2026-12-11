@@ -1,5 +1,7 @@
 """Readable text for people. The JSON envelope is the contract; this is a convenience."""
 
+from datetime import datetime
+
 from osrs_lookup.models import Envelope
 
 CELL_LIMIT = 60
@@ -138,9 +140,19 @@ def _degraded(data: dict) -> str:
     )
 
 
+def next_budget_slot(reset_at: datetime) -> str:
+    return f"Next request slot may open at: {reset_at}"
+
+
 def cache_stats(data: dict, meta: object) -> str:
     cache, budget = data["cache"], data["budget"]
     hit_rate = f", hit rate {cache['hit_rate']:.0%}" if cache["hit_rate"] is not None else ""
+    oldest_expires = budget["window_reset_at"]
+    expiry = (
+        f"Oldest counted request ages out at: {oldest_expires}"
+        if oldest_expires
+        else "No counted requests in this window"
+    )
     return "\n".join(
         [
             f"Cache: {cache['entries']} entries "
@@ -152,10 +164,27 @@ def cache_stats(data: dict, meta: object) -> str:
             f"Budget: {budget['used']} of {budget['limit']} upstream requests used "
             f"({budget['remaining']} remaining) in a "
             f"{budget['window_seconds'] / 60:.0f} minute window",
-            f"  window resets at {budget['window_reset_at'] or 'now (nothing used)'}",
+            f"  {expiry}",
             f"Upstream requests since install: {budget['upstream_requests_total']}",
         ]
     )
+
+
+def cache_find(data: dict, meta: object) -> str:
+    entries = data["entries"]
+    if not entries:
+        return "No matching cached page responses."
+    rows = [
+        [
+            entry["key"],
+            f"section {entry['section']}" if "section" in entry else entry["mode"],
+            "fresh" if entry["fresh"] else "expired",
+            entry["fetched_at"].isoformat(),
+            ", ".join(entry["titles"]),
+        ]
+        for entry in entries
+    ]
+    return _table(["Key", "Mode", "Status", "Fetched", "Matching titles"], rows)
 
 
 def cache_inspect(data: dict, meta: object) -> str:

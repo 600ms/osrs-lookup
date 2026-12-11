@@ -1,6 +1,6 @@
 [project]
 name = "osrs-lookup"
-version = "0.1.0"
+version = "0.1.1"
 description = "Cached, rate-limited lookup gateway for OSRS wiki and Grand Exchange data"
 readme = "README.md"
 requires-python = ">=3.11"

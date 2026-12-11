@@ -21,8 +21,7 @@ from osrs_lookup.models import Envelope
 from osrs_lookup.service import Gateway
 
 # Every annotation is set on purpose: the SDK leaves the others null, and the protocol's
-# default for a destructive tool is true. The accepted contract marks all seven tools
-# open-world, including the two cache reads.
+# default for a destructive tool is true. The existing tools keep their published hints.
 TOOL_ANNOTATIONS = ToolAnnotations(
     read_only_hint=True,
     destructive_hint=False,
@@ -41,6 +40,7 @@ TOOL_ORDER = (
     "osrs_prices",
     "osrs_cache_stats",
     "osrs_cache_inspect",
+    "osrs_cache_find",
 )
 
 STANDARD_HTTP_HOST = "127.0.0.1"
@@ -66,7 +66,7 @@ def _wire(envelope: Envelope, renderer: Callable[..., str]) -> CallToolResult:
         if error.recovery:
             summary += f"\nRecovery: {error.recovery}"
         if error.reset_at:
-            summary += f"\nBudget window resets at: {error.reset_at}"
+            summary += f"\n{render.next_budget_slot(error.reset_at)}"
     return CallToolResult(
         content=[TextContent(type="text", text=summary)],
         structured_content=envelope.model_dump(mode="json"),
@@ -267,6 +267,24 @@ def _register(server: MCPServer, runner: _Runner) -> None:
     ) -> ENVELOPE_RESULT:
         """Show one cache entry: its request URL, age, validators and cached body."""
         return runner(lookups.cache_inspect, render.cache_inspect, key=key)
+
+    @server.tool(
+        name="osrs_cache_find",
+        annotations=TOOL_ANNOTATIONS.model_copy(update={"open_world_hint": False}),
+    )
+    def cache_find(
+        title: Annotated[str, Field(description="Wiki page title or title fragment.")],
+        limit: Annotated[
+            int,
+            Field(
+                ge=1,
+                le=lookups.MAX_CACHE_FIND_LIMIT,
+                description="Maximum number of matching cached responses.",
+            ),
+        ] = lookups.DEFAULT_CACHE_FIND_LIMIT,
+    ) -> ENVELOPE_RESULT:
+        """Find cached page keys, modes and freshness by title. No network calls or page text."""
+        return runner(lookups.cache_find, render.cache_find, title=title, limit=limit)
 
 
 def build_server(

@@ -22,7 +22,7 @@ Every command prints one JSON envelope: `ok`, `data`, `error`, `meta`. `meta.cac
 | `0` | Success |
 | `2` | Usage or configuration error |
 | `3` | Rate limited. Terminal: do not retry |
-| `4` | Request budget spent. Terminal until the window resets |
+| `4` | Request budget spent. Stop fresh lookups for now; the next slot is not reserved |
 | `5` | Upstream error |
 | `6` | Structured table lookup unavailable |
 

@@ -88,6 +88,15 @@ class CacheStats:
     db_size_bytes: int
 
 
+@dataclass(frozen=True)
+class PageRequestMetadata:
+    key: str
+    url: str
+    titles: list[str]
+    fetched_at: float
+    stale_after: float
+
+
 class Cache:
     """One cache file. Safe to share between threads in one process."""
 
@@ -258,6 +267,29 @@ class Cache:
 
     def inspect(self, key: str) -> CacheEntry | None:
         return self.get(key)
+
+    def page_request_metadata(self) -> list[PageRequestMetadata]:
+        """Read page titles and timestamps from existing responses, without loading their prose."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT key, url, fetched_at, stale_after,
+                       (SELECT json_group_array(json_extract(page.value, '$.title'))
+                        FROM json_each(content.body, '$.query.pages') AS page
+                        WHERE page.type = 'object' AND
+                              json_type(page.value, '$.title') = 'text'),
+                       json_extract(body, '$.parse.title')
+                FROM content WHERE key GLOB 'page:*'
+                ORDER BY fetched_at DESC, key
+                """
+            ).fetchall()
+        entries = []
+        for key, url, fetched_at, stale_after, query_titles, parsed_title in rows:
+            titles = json.loads(query_titles)
+            if isinstance(parsed_title, str):
+                titles.append(parsed_title)
+            entries.append(PageRequestMetadata(key, url, titles, fetched_at, stale_after))
+        return entries
 
     def stats(self, now: float | None = None) -> CacheStats:
         current = time.time() if now is None else now

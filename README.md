@@ -15,7 +15,7 @@ Agents and the scripts they write often fetch wiki pages repeatedly, in parallel
 Install the release with [`uv`](https://docs.astral.sh/uv/), pinned to a tag:
 
 ```bash
-uv tool install git+https://github.com/600ms/osrs-lookup@v0.1.0
+uv tool install git+https://github.com/600ms/osrs-lookup@v0.1.1
 ```
 
 This installs the `osrs-lookup` command. `uv` provisions a suitable Python (3.11 or newer) when none is present. Pin a tag: an unpinned install tracks the default branch and drifts. For work on the code itself, install from a checkout with `uv tool install -e .` instead (see Development).
@@ -99,13 +99,15 @@ Every command accepts `--json` for a stable JSON result and prints readable text
 | `0` | Success |
 | `2` | Usage or configuration error, including a missing or invalid contact |
 | `3` | Rate limited by the upstream. Terminal: do not retry |
-| `4` | Request budget exhausted. Terminal until the window resets |
+| `4` | Request budget exhausted. Stop fresh lookups for now |
 | `5` | Upstream error |
 | `6` | Structured table lookup unavailable |
 
 ## Cache and request budget
 
-Answers are cached in a SQLite file per operating system, with a lifetime suited to each data source. A repeat lookup costs no upstream request. Uncached lookups are limited to 20 upstream requests in any rolling 15 minute window by default. When the budget is spent the tool says when the window resets and keeps serving cached answers. `osrs-lookup cache stats` shows both.
+Answers are cached in a SQLite file per operating system, with a lifetime suited to each data source. A fresh cache hit costs no upstream request. By default, the gateway allows 20 upstream requests per rolling 15 minute window. When the budget is spent, the reported time tells you when the oldest counted request ages out. It does not reset the whole budget or reserve a slot for you. Cached answers remain available.
+
+Use `osrs-lookup cache stats` to see the budget and `osrs-lookup cache find "Abyssal whip"` to find cached page responses by title, even if they came from a batch. Pass a matching key to `osrs-lookup cache inspect` to read the cached response. Neither command contacts the wiki.
 
 ## MCP server
 

@@ -101,19 +101,19 @@ def structured_failure(result: object) -> dict:
 # -- the fixed tool surface ----------------------------------------------------------
 
 
-def test_the_seven_tools_list_in_order_with_read_only_annotations(tmp_path, clock) -> None:
+def test_the_tools_list_in_order_with_read_only_annotations(tmp_path, clock) -> None:
     tools = list_tools(default_server(Router(), clock, tmp_path / "cache.db"))
     assert [tool.name for tool in tools] == list(TOOL_ORDER)
     expected = {
         "read_only_hint": True,
         "destructive_hint": False,
         "idempotent_hint": True,
-        "open_world_hint": True,
     }
     for tool in tools:
         assert isinstance(tool.annotations, ToolAnnotations)
         for name, value in expected.items():
             assert getattr(tool.annotations, name) is value
+        assert tool.annotations.open_world_hint is (tool.name != "osrs_cache_find")
 
 
 def test_every_tool_advertises_an_input_and_output_schema(tmp_path, clock) -> None:
@@ -169,6 +169,7 @@ def test_the_cache_tools_read_without_a_request(tmp_path, clock) -> None:
     router = Router()
     server = default_server(router, clock, tmp_path / "cache.db")
     call(server, "osrs_prices", {"endpoint": "mapping", "include_all": True})
+    call(server, "osrs_page", {"titles": ["Raw lobster"], "intro": True})
     sent = len(router.requests)
 
     stats = structured_success(call(server, "osrs_cache_stats", {}))
@@ -176,6 +177,9 @@ def test_the_cache_tools_read_without_a_request(tmp_path, clock) -> None:
     entry = structured_success(call(server, "osrs_cache_inspect", {"key": "prices:mapping"}))
     assert entry["data"]["key"] == "prices:mapping"
     assert entry["data"]["body"] == MAPPING
+    found = structured_success(call(server, "osrs_cache_find", {"title": "raw lobster"}))
+    assert found["data"]["entries"][0]["mode"] == "intro"
+    assert found["meta"]["upstream_requests"] == 0
     assert len(router.requests) == sent
 
 
@@ -258,10 +262,13 @@ def test_a_spent_budget_is_not_retryable_and_carries_reset_at(tmp_path, clock) -
     # Two uncached searches spend the budget of two; the third trips the terminal rule.
     for query in ("raw lobster", "raw shark"):
         structured_success(call(server, "osrs_search", {"query": query}))
-    envelope = structured_failure(call(server, "osrs_search", {"query": "cooked shark"}))
+    result = call(server, "osrs_search", {"query": "cooked shark"})
+    envelope = structured_failure(result)
     assert envelope["error"]["code"] == "budget_exhausted"
     assert envelope["error"]["retryable"] is False
     assert envelope["error"]["reset_at"] is not None
+    assert "Next request slot may open at" in result.content[0].text
+    assert "another caller may use it first" in envelope["error"]["recovery"]
 
 
 def test_envelope_codes_and_the_cli_exit_code_map_agree(tmp_path, clock) -> None:
