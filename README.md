@@ -137,6 +137,16 @@ uv run ruff format .           # format
 uv run pre-commit run --all-files
 ```
 
+## Publishing a release
+
+After the version bump is merged, open **Actions → Publish release → Run workflow**,
+select `main`, and enter the matching tag (for example `v0.1.2`). The workflow tests
+that commit, builds the wheel and source archive, then tags the commit and publishes
+both archives on GitHub. Merging a pull request does not publish a release.
+
+If publishing stops partway through, check for an existing draft release before
+rerunning. The workflow will not move an existing tag to a different commit.
+
 ## License
 
 MIT-0 (no attribution required). See [LICENSE](LICENSE).
