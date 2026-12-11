@@ -190,8 +190,20 @@ TILDE_PATH = re.compile(r"(?<![\w])~[/\\]")
 # Machine names, which identify the machine they name.
 OWNER_HOST = re.compile(r"\bDESKTOP-[A-Z0-9]{5,}\b")
 
+GIT_IDENTITY_TRAILER = re.compile(
+    r"(?:co-authored-by|signed-off-by|reviewed-by|acked-by|tested-by):"
+    r"[ \t]+[^<>@\r\n]*[^\s<>@][ \t]+<[^<>\s@]+@[^<>\s@]+>[ \t]*",
+    re.IGNORECASE,
+)
+
+
+def message_non_example_email(line: str) -> bool:
+    # The address in a standard identity trailer is attribution, not a contact leak.
+    return GIT_IDENTITY_TRAILER.fullmatch(line) is None and non_example_email(line)
+
+
 MESSAGE_RULES: list[tuple[str, Callable[[str], bool]]] = [
-    ("contact address", non_example_email),
+    ("contact address", message_non_example_email),
     ("windows path", lambda line: bool(WINDOWS_ABSOLUTE.search(line))),
     ("personal path", lambda line: bool(POSIX_PERSONAL.search(line) or TILDE_PATH.search(line))),
     ("host name", lambda line: bool(OWNER_HOST.search(line))),
@@ -220,6 +232,10 @@ def message_violations(message: str) -> list[str]:
         pytest.param(
             "chore: reach the maintainer at person@personal-domain.net", "contact address"
         ),
+        pytest.param("Co-Authored-By: email me at person@personal-domain.net", "contact address"),
+        pytest.param("Co-Authored-By: a@personal-domain.net <jane@company.org>", "contact address"),
+        pytest.param("Signed-off-by: Jane from DESKTOP-ABC123 <jane@company.org>", "host name"),
+        pytest.param("Reviewed-by: Jane from /home/someone/ <jane@company.org>", "personal path"),
     ],
 )
 def test_a_commit_message_with_a_private_marker_is_caught(message: str, label: str) -> None:
@@ -239,6 +255,11 @@ def test_a_commit_message_with_a_private_marker_is_caught(message: str, label: s
             "Phase 2 release: license, packaged skill, CI and public docs"
         ),
         pytest.param("fix: serve the skill text from the built package"),
+        pytest.param(
+            "docs: improve onboarding\n\nCo-Authored-By: Jane Doe "
+            "<12345+jane@users.noreply.github.com>"
+        ),
+        pytest.param("fix: correct a lookup\n\nSigned-off-by: Jane Doe <jane@company.org>"),
     ],
 )
 def test_a_commit_message_in_plain_repository_language_passes(message: str) -> None:
@@ -246,10 +267,25 @@ def test_a_commit_message_in_plain_repository_language_passes(message: str) -> N
     assert message_violations(message) == []
 
 
+def _git_env() -> dict[str, str]:
+    """Let Git resolve the location from cwd, even when called inside a worktree hook."""
+    env = os.environ.copy()
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        env.pop(name, None)
+    return env
+
+
 def _git(repo: Path, *args: str) -> str | None:
     try:
         return subprocess.run(
-            ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+            ["git", *args], cwd=repo, env=_git_env(), capture_output=True, text=True, check=True
         ).stdout
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -309,7 +345,7 @@ def _git_repo_with_a_branch_commit(tmp_path: Path, branch_message: str) -> Path:
     ]
 
     def run(*args: str) -> None:
-        subprocess.run([*git, *args], cwd=repo, check=True, capture_output=True)
+        subprocess.run([*git, *args], cwd=repo, env=_git_env(), check=True, capture_output=True)
 
     run("init", "-b", "main")
     (repo / "file.txt").write_text("base\n", encoding="utf-8")
@@ -324,11 +360,16 @@ def _git_repo_with_a_branch_commit(tmp_path: Path, branch_message: str) -> Path:
     return repo
 
 
-def test_every_commit_of_a_change_is_scanned_not_only_the_tip(tmp_path: Path) -> None:
+def test_every_commit_of_a_change_is_scanned_not_only_the_tip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A generated merge tip describes nothing in the change, so a tip-only scan passes a
     leaky branch commit. The scan must reach every commit the change carries."""
     leaky = "fix: read ~/.config/tool/config.toml first"
+    parent_index = tmp_path / "parent-worktree-index"
+    monkeypatch.setenv("GIT_INDEX_FILE", str(parent_index))
     repo = _git_repo_with_a_branch_commit(tmp_path, leaky)
+    assert not parent_index.exists(), "fixture commits must not write the caller's index"
     scanned = scanned_commit_messages(repo=repo)
     assert scanned is not None, "git history is present, so messages must be scanned"
     assert any(message_violations(message) for _, message in scanned), (
@@ -400,7 +441,9 @@ def test_the_pushed_range_is_read_from_the_environment(
     ]
 
     def run(*args: str) -> str:
-        done = subprocess.run([*git, *args], cwd=repo, check=True, capture_output=True, text=True)
+        done = subprocess.run(
+            [*git, *args], cwd=repo, env=_git_env(), check=True, capture_output=True, text=True
+        )
         return done.stdout
 
     run("init", "-b", "main")

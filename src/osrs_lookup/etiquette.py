@@ -70,7 +70,7 @@ class Gate:
     def admit(self) -> Admission:
         """Reserve the next slot and count it against the budget.
 
-        Raises ``BudgetExhaustedError`` with the window-reset time when the budget is spent.
+        Raises ``BudgetExhaustedError`` with the next request expiry when the budget is spent.
         Nothing is changed in that case, so a spent budget never delays other callers.
         """
         settings = self._settings
@@ -89,8 +89,12 @@ class Gate:
                     raise BudgetExhaustedError(
                         f"request budget spent: {used} of {settings.max_requests} "
                         f"upstream requests used in the last {settings.window_minutes} minutes",
-                        recovery="Wait for the budget window to reset, then retry. "
-                        "Cached answers are still served.",
+                        recovery=(
+                            "The next slot is not reserved; another caller may use it first. "
+                            if settings.max_requests
+                            else "The configured request budget is zero. "
+                        )
+                        + "Cached answers are still served.",
                         reset_at=_reset_time(conn, settings.session, now, window),
                     )
 

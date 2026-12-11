@@ -46,7 +46,7 @@ MCP (server.py) /          |                        |
 | Spacing | At least 1 second between upstream requests, across all processes on the machine. The floor is 0.5 seconds |
 | Budget | At most 20 uncached upstream requests in any rolling 15 minute window, by default. Retries count |
 | Backoff | On 429 and 503, wait as `Retry-After` asks, up to three retries. Then stop with a terminal `rate_limited` error |
-| Recovery | A spent budget reports when the window resets. Cached answers keep being served |
+| Recovery | A spent budget reports when the oldest counted request ages out, if known. The slot is not reserved. Cached answers keep being served |
 | Cache admin | `cache clear` removes cached content only. The limiter and budget state cannot be reset by any tool |
 
 A human at a terminal can raise the budget for one run with `--max-requests`. No MCP tool argument can.
@@ -62,6 +62,7 @@ A human at a terminal can raise the budget for one run with `--max-requests`. No
 | `bucket ...` | `osrs_bucket` | Bucket query API (best effort) | 12 h, or 24 h for the table inventory |
 | `cache stats` | `osrs_cache_stats` | none | |
 | `cache inspect <key>` | `osrs_cache_inspect` | none | |
+| `cache find <title>` | `osrs_cache_find` | none | |
 | `cache clear` | not registered | none | |
 
 - **`page`** accepts several titles and batches them, so callers never need to loop over titles one request at a time. Options select extracts, wikitext, revision identifiers, a section list, one section, or image metadata. A page whose plain-text extract is empty (template-wrapped pages) carries a hint pointing at `--wikitext` and `--sections`.
@@ -69,7 +70,7 @@ A human at a terminal can raise the budget for one run with `--max-requests`. No
 - **Structured flags are compiled, not passed through.** Only lowercase table and field names are accepted. A condition value that is a bare number is sent as a number. Every other value becomes an escaped string literal, so input cannot end the literal early.
 - **Check field names first.** A table's fields are not guessable. For example, the item table is `infobox_item` and names an item in `item_name`.
 - **Bucket is best effort.** Its API is unstable upstream. When a Bucket lookup fails and the query names a single wiki page, the tool returns the page itself marked `degraded: true`. When the query selects many rows, it returns a structured `bucket_unavailable` error (exit code 6).
-- **Item identifiers.** The prices mapping covers tradeable items only. The identifier of an untradeable item comes from a Bucket table or from the wikitext of its page. A name the mapping does not know returns `unresolved_names` and cheap `name_suggestions` from the mapping already fetched.
+- **Item identifiers.** The prices mapping covers tradeable items only. The identifier of an untradeable item comes from a Bucket table or from the wikitext of its page. When both ID and name filters are set, all price endpoints select items matching either. A name the mapping does not know returns `unresolved_names` and cheap `name_suggestions` from the mapping already fetched.
 - **`--refresh`** fetches again once, whatever the cache says. It is still rate limited and counted against the budget.
 
 ## Result envelope
@@ -102,7 +103,7 @@ Every command returns one JSON object, in `--json` output and in MCP `structured
 | `meta.stale` | The upstream failed and an expired cached answer was served |
 | `meta.degraded` | The structured source failed and a fallback answer was served |
 
-`error.retryable` is `false` for `rate_limited` and `budget_exhausted`. A caller that sees either must wait for the stated recovery condition.
+`error.retryable` is `false` for `rate_limited` and `budget_exhausted`. When present, `error.reset_at` marks the next expiry in the shared rolling budget, not a full reset or guaranteed capacity. `cache stats` reports the same expiry in `budget.window_reset_at`.
 
 ## Exit codes
 
@@ -111,7 +112,7 @@ Every command returns one JSON object, in `--json` output and in MCP `structured
 | `0` | Success |
 | `2` | Usage or configuration error |
 | `3` | Rate limited by the upstream. Do not retry |
-| `4` | Request budget exhausted. Wait for the window to reset |
+| `4` | Request budget exhausted. Stop fresh lookups for now |
 | `5` | Upstream error |
 | `6` | Structured table lookup unavailable |
 
@@ -123,14 +124,15 @@ Every command returns one JSON object, in `--json` output and in MCP `structured
 - When the upstream fails or the budget is spent and an expired entry exists, the expired answer is served and marked `stale: true`.
 - An answer the upstream delivered with an error inside it is never stored, so a failed lookup is retried on the next call.
 - Each entry records the full request URL, so `cache inspect` shows which request produced it.
+- `cache find <title>` searches locally cached page responses by requested or resolved title, ignoring case and treating underscores as spaces. It returns matching keys, titles, read modes, fetch times and freshness in newest-first order. It returns at most ten entries by default (up to fifty with `--limit`); use `cache inspect <key>` for the body. A matching cached response can still contain a redirect or a missing page.
 
 ## MCP contract
 
 - The server runs over stdio (`osrs-lookup mcp`). A Streamable HTTP mode exists in code (`osrs-lookup serve`) for hosts that need it.
 - Each tool returns the result envelope in `structuredContent` and a readable summary in `content`. A failed call returns the failure envelope in `structuredContent` with `isError` set to `true`, so a caller can read `retryable` and `recovery` the same way for every tool.
 - Every tool declares one `outputSchema`, the schema of the result envelope.
-- Every tool declares that it is read-only, non-destructive, idempotent, and may touch the open world.
-- Tools are registered in a fixed order: `osrs_bucket`, `osrs_page`, `osrs_search`, `osrs_category`, `osrs_prices`, `osrs_cache_stats`, `osrs_cache_inspect`.
+- Every tool declares that it is read-only, non-destructive, and idempotent. `osrs_cache_find` declares that it only operates locally.
+- Tools are registered in a fixed order: `osrs_bucket`, `osrs_page`, `osrs_search`, `osrs_category`, `osrs_prices`, `osrs_cache_stats`, `osrs_cache_inspect`, `osrs_cache_find`.
 - `osrs_prices` accepts one `id` or `name` as a plain value or a list, and refuses a call with no filter unless `include_all` is set.
 - `cache clear` is not an MCP tool. An autonomous agent has no reason to clear a cache.
 - The server exits at startup if no contact is configured.
@@ -171,7 +173,7 @@ Each rule has a test in `tests/`. Tests inject a mock transport, so they never c
 | Each exit code is returned for the condition that causes it | `tests/test_cli.py` |
 | The command line refuses to run without a contact, in a real process | `tests/test_cli.py` |
 | Every MCP result validates against its declared schema | `tests/test_server.py` |
-| The server registers seven tools in a fixed order, each annotated read-only, non-destructive, idempotent and open-world | `tests/test_server.py` |
+| The server registers its tools in a fixed order, with read-only and non-destructive annotations | `tests/test_server.py` |
 | A failed tool call returns the failure envelope, with terminal errors marked not retryable | `tests/test_server.py` |
 | The MCP server refuses to start without a contact, over real stdio | `tests/test_server.py` |
 | Tracked files carry no contact address or personal path | `tests/test_repo_hygiene.py` |

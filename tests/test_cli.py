@@ -450,6 +450,24 @@ def test_cache_stats_json_shape(cli: CliClient) -> None:
     assert set(envelope.data["budget"]) >= {"used", "limit", "remaining", "window_seconds"}
 
 
+def test_cache_find_returns_a_key_that_cache_inspect_can_read(cli: CliClient) -> None:
+    router = Router()
+    router.on("extracts", pages(wiki_page("Raw lobster", extract="A crustacean")))
+    fetched = route_and_run(cli, router, "page", "Raw lobster", "--intro")
+    assert fetched.exit_code == 0
+
+    result = route_and_run(cli, router, "cache", "find", "lobster", "--limit", "1", "--json")
+    assert result.exit_code == 0
+    envelope = json_envelope(result)
+    entry = envelope.data["entries"][0]
+    assert entry["mode"] == "intro" and "body" not in entry
+    assert envelope.meta.upstream_requests == 0
+
+    inspected = route_and_run(cli, router, "cache", "inspect", entry["key"], "--json")
+    assert inspected.exit_code == 0 and "A crustacean" in inspected.stdout
+    assert len(router.requests) == 1
+
+
 def test_cache_clear_removes_entries_keeps_budget(cli: CliClient) -> None:
     router = Router()
     router.on("list=search", search_result(hit("Raw lobster", pageid=9)))

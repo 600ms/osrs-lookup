@@ -4,6 +4,7 @@ import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from urllib.parse import parse_qs, urlsplit
 
 from osrs_lookup.errors import (
     BucketUnavailableError,
@@ -11,7 +12,7 @@ from osrs_lookup.errors import (
     UpstreamError,
     UsageError,
 )
-from osrs_lookup.models import Envelope, Meta
+from osrs_lookup.models import Envelope, Meta, iso_utc
 from osrs_lookup.service import FetchResult, Gateway
 from osrs_lookup.sources import PRICES_API, TTL_SECONDS, WIKI_API, cache_key
 from osrs_lookup.sources import bucket as bucket_source
@@ -20,6 +21,8 @@ from osrs_lookup.sources import prices as prices_source
 
 DEFAULT_SEARCH_LIMIT = 10
 DEFAULT_CATEGORY_LIMIT = 50
+DEFAULT_CACHE_FIND_LIMIT = 10
+MAX_CACHE_FIND_LIMIT = 50
 
 
 @dataclass
@@ -95,7 +98,11 @@ def prices(
         mapping = []
 
     if endpoint == prices_source.MAPPING:
-        records = [record for record in mapping if _mapping_record_matches(record, ids, names)]
+        id_set = set(ids)
+        folded_names = {name.casefold() for name in names}
+        records = [
+            record for record in mapping if _mapping_record_matches(record, id_set, folded_names)
+        ]
         data = {"endpoint": endpoint, "items": records}
         if names:
             known = {str(record["name"]).casefold() for record in mapping}
@@ -162,12 +169,10 @@ def _mapping(gateway: Gateway, refresh: bool, tally: Tally, *, needed: bool) -> 
     return result.data
 
 
-def _mapping_record_matches(record: dict, ids: list[int], names: list[str]) -> bool:
-    if ids and int(record["id"]) not in ids:
-        return False
-    if names and str(record["name"]).casefold() not in {n.casefold() for n in names}:
-        return False
-    return True
+def _mapping_record_matches(record: dict, ids: set[int], folded_names: set[str]) -> bool:
+    if not ids and not folded_names:
+        return True
+    return int(record["id"]) in ids or str(record["name"]).casefold() in folded_names
 
 
 # -- search and categories -------------------------------------------------------
@@ -537,18 +542,64 @@ def cache_inspect(gateway: Gateway, key: str) -> Envelope:
     entry = gateway.cache.get(key)
     if entry is None:
         raise UsageError(f"no cache entry named {key!r}")
+    remaining = entry.seconds_remaining(now=gateway._clock())
     data = {
         "key": entry.key,
         "url": entry.url,
         "fetched_at": entry.fetched_at,
         "ttl_seconds": entry.ttl_seconds,
-        "seconds_remaining": entry.seconds_remaining(),
-        "fresh": entry.seconds_remaining() > 0,
+        "seconds_remaining": remaining,
+        "fresh": remaining > 0,
         "etag": entry.etag,
         "last_modified": entry.last_modified,
         "body": entry.body,
     }
     return Envelope.success(data, Meta(cached=True))
+
+
+def cache_find(gateway: Gateway, title: str, limit: int = DEFAULT_CACHE_FIND_LIMIT) -> Envelope:
+    """Find cached page requests by title without spending an upstream request."""
+    needle = _fold_title(title)
+    _require(needle, "cache find needs a page title or title fragment")
+    _require(
+        1 <= limit <= MAX_CACHE_FIND_LIMIT,
+        f"cache find limit must be between 1 and {MAX_CACHE_FIND_LIMIT}",
+    )
+    now = gateway._clock()
+    matches = []
+    for entry in gateway.cache.page_request_metadata():
+        params = parse_qs(urlsplit(entry.url).query)
+        requested_titles = params.get("titles", params.get("page", [""]))[0].split("|")
+        matched_titles = _unique(
+            name for name in (*requested_titles, *entry.titles) if needle in _fold_title(name)
+        )
+        if not matched_titles:
+            continue
+        match = {
+            "key": entry.key,
+            "titles": matched_titles,
+            "mode": _page_request_mode(params),
+            "fetched_at": iso_utc(entry.fetched_at),
+            "fresh": entry.stale_after > now,
+        }
+        if "section" in params:
+            match["section"] = params["section"][0]
+        matches.append(match)
+        if len(matches) == limit:
+            break
+    return Envelope.success({"entries": matches}, Meta(cached=True))
+
+
+def _fold_title(title: str) -> str:
+    return " ".join(title.replace("_", " ").split()).casefold()
+
+
+def _page_request_mode(params: dict[str, list[str]]) -> str:
+    if params.get("action") == ["parse"]:
+        return "section" if "section" in params else "sections"
+    if "rvslots" in params:
+        return "wikitext"
+    return "intro" if "exintro" in params else "extract"
 
 
 def cache_clear(gateway: Gateway, older_than: str | None = None) -> Envelope:
@@ -575,6 +626,7 @@ __all__ = [
     "Tally",
     "bucket",
     "cache_clear",
+    "cache_find",
     "cache_inspect",
     "cache_stats",
     "category",
