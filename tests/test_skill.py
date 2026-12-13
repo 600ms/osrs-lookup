@@ -298,6 +298,9 @@ def test_an_install_from_a_built_wheel_carries_the_skill(tmp_path: Path) -> None
     assert printed.stderr == b""
     assert printed.stdout == CANONICAL.read_bytes()
 
+    frontmatter = printed.stdout.decode("utf-8").split("---", 2)[1]
+    metadata = frontmatter.split("\nmetadata:\n", 1)[1].splitlines()
+    assert '  source: "https://github.com/600ms/osrs-lookup"' in metadata
     stated = skill_module.stated_version(printed.stdout.decode("utf-8"))
     pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     assert stated == pyproject["project"]["version"], "skill version must match the package"
