@@ -56,6 +56,8 @@ local edits before replacing it.
 
 Run `osrs-lookup skill --check "path/to/osrs-wiki-lookup/SKILL.md"` against the
 copy your host actually loads. A manual copy should match the bundled skill.
+The bundled skill lists its repository in `metadata.source`. This identifies
+the project but does not register a manual copy for updates.
 An installer may add tracking fields to the frontmatter, which can make the
 text check differ. In that case, confirm the source tag and `metadata.version`,
 and review the diff rather than stripping the installer's metadata.
