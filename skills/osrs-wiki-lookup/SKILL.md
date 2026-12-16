@@ -2,11 +2,11 @@
 name: osrs-wiki-lookup
 description: "Look up Old School RuneScape (OSRS) data through the osrs-lookup CLI or its MCP tools: Grand Exchange prices, wiki page text, page titles and structured wiki tables. Use for any OSRS lookup instead of web search or fetching wiki pages directly."
 metadata:
-  version: "0.1.1"
+  version: "0.1.2"
   source: "https://github.com/600ms/osrs-lookup"
 ---
 
-Requires: osrs-lookup >= 0.1.1
+Requires: osrs-lookup >= 0.1.2
 
 # OSRS lookup
 

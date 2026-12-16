@@ -15,7 +15,7 @@ Agents and the scripts they write often fetch wiki pages repeatedly, in parallel
 Install the release with [`uv`](https://docs.astral.sh/uv/), pinned to a tag:
 
 ```bash
-uv tool install git+https://github.com/600ms/osrs-lookup@v0.1.1
+uv tool install git+https://github.com/600ms/osrs-lookup@v0.1.2
 ```
 
 This installs the `osrs-lookup` command. `uv` provisions a suitable Python (3.11 or newer) when none is present. Pin a tag: an unpinned Git install follows the default branch. For work on the code itself, use the [checkout's project environment](#development) without replacing the installed release.
