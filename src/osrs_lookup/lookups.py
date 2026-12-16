@@ -849,14 +849,13 @@ def _fold_title(title: str) -> str:
 def _page_request_mode(params: dict[str, list[str]]) -> str:
     if params.get("action") == ["parse"]:
         return "section" if "section" in params else "sections"
-    if "rvslots" in params:
-        return "wikitext"
-    return "intro" if "exintro" in params else "extract"
+    base = "wikitext" if "rvslots" in params else ("intro" if "exintro" in params else "extract")
+    return f"{base}+imageinfo" if "iiprop" in params else base
 
 
 def cache_clear(gateway: Gateway, older_than: str | None = None) -> Envelope:
     seconds = parse_duration(older_than) if older_than else None
-    removed = gateway.cache.clear(older_than_seconds=seconds)
+    removed = gateway.cache.clear(older_than_seconds=seconds, now=gateway._clock())
     return Envelope.success({"removed": removed}, Meta(cached=True))
 
 

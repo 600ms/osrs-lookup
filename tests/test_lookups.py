@@ -873,6 +873,71 @@ def test_single_title_revalidates_with_304_not_modified(make_routed) -> None:
     assert calls == 2
 
 
+def test_aliased_single_title_revalidates_with_304_and_touches_alias(make_routed) -> None:
+    gateway, router, clock = make_routed()
+    step = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return httpx2.Response(
+                200,
+                json=pages(wiki_page("Abyssal whip", extract="A whip")),
+                headers={"ETag": '"whip-v1"'},
+            )
+        if step == 2:
+            return httpx2.Response(
+                200,
+                json=pages(
+                    wiki_page("Abyssal whip", extract="A whip"),
+                    redirects=[{"from": "Whip alias", "to": "Abyssal whip"}],
+                ),
+                headers={"ETag": '"whip-v1"'},
+            )
+        assert request.headers.get("If-None-Match") == '"whip-v1"'
+        return httpx2.Response(304)
+
+    router.on_raw("extracts", handler)
+    # Seed canonical with validator, then seed alias via refresh, then expire and revalidate.
+    page(gateway, ["Abyssal whip"])
+    page(gateway, ["Whip alias"], refresh=True)
+    # Restore canonical validator as if canonical was fetched directly before the alias expired.
+    canonical_key = cache_key("page", False, False, False, "Abyssal whip")
+    canonical = gateway.cache.get(canonical_key)
+    assert canonical is not None
+    gateway.cache.put(
+        canonical.key,
+        canonical.url,
+        canonical.body,
+        fetched_at=canonical.fetched_at,
+        ttl_seconds=canonical.ttl_seconds,
+        content_type=canonical.content_type,
+        etag='"whip-v1"',
+    )
+
+    clock.advance(TTL_SECONDS["page"] + 1)
+    revalidated = page(gateway, ["Whip alias"])
+    assert revalidated.meta.cached is True and revalidated.meta.upstream_requests == 1
+    assert revalidated.data["pages"][0]["title"] == "Abyssal whip"
+    assert revalidated.data["pages"][0]["requested_as"] == "Whip alias"
+    alias_entry = gateway.cache.get(cache_key("page-alias", False, False, False, "Whip alias"))
+    assert alias_entry is not None and alias_entry.stale_after > clock()
+
+
+def test_cache_find_surfaces_imageinfo_in_mode(make_routed) -> None:
+    gateway, router, _ = make_routed()
+    router.on(
+        "extracts",
+        pages(wiki_page("File:Raw lobster.png", extract="", imageinfo=[{"mime": "image/png"}])),
+    )
+    page(gateway, ["File:Raw lobster.png"])
+    page(gateway, ["File:Raw lobster.png"], imageinfo=True)
+
+    modes = {entry["mode"] for entry in cache_find(gateway, "Raw lobster.png").data["entries"]}
+    assert modes == {"extract", "extract+imageinfo"}
+
+
 def test_cache_find_and_inspect_handle_legacy_multipage_batch_entries(make_routed) -> None:
     gateway, _, clock = make_routed()
     batch_key = cache_key("page", False, True, False, "Raw lobster", "Whip alias")
@@ -1011,15 +1076,19 @@ def test_cache_clear_removes_content_but_leaves_the_budget(make_routed) -> None:
 
 
 def test_cache_clear_older_than_keeps_a_fresh_entry(make_routed) -> None:
-    gateway, router, _ = make_routed()
+    gateway, router, clock = make_routed()
     router.on("list=search", search_result(hit("Lobster")))
     search(gateway, "lobster")
     key = cache_key("search", "lobster", 10)
 
+    clock.advance(1800)
     result = cache_clear(gateway, older_than="1h")
-
     assert result.data == {"removed": 0}
     assert cache_inspect(gateway, key).data["key"] == key
+
+    clock.advance(2000)
+    expired_clear = cache_clear(gateway, older_than="1h")
+    assert expired_clear.data == {"removed": 1}
 
 
 # -- parse_duration ------------------------------------------------------------------
