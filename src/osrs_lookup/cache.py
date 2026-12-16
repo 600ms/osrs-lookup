@@ -95,6 +95,7 @@ class PageRequestMetadata:
     titles: list[str]
     fetched_at: float
     stale_after: float
+    aliases: tuple[str, ...] = ()
 
 
 class Cache:
@@ -283,13 +284,47 @@ class Cache:
                 ORDER BY fetched_at DESC, key
                 """
             ).fetchall()
+            alias_rows = self._conn.execute(
+                """
+                SELECT json_extract(body, '$.target_key'), json_extract(body, '$.from')
+                FROM content WHERE key GLOB 'page-alias:*'
+                ORDER BY fetched_at DESC, key
+                """
+            ).fetchall()
+        aliases_by_target: dict[str, list[str]] = {}
+        for target_key, alias_from in alias_rows:
+            if isinstance(target_key, str) and isinstance(alias_from, str):
+                aliases_by_target.setdefault(target_key, []).append(alias_from)
         entries = []
         for key, url, fetched_at, stale_after, query_titles, parsed_title in rows:
             titles = json.loads(query_titles)
             if isinstance(parsed_title, str):
                 titles.append(parsed_title)
-            entries.append(PageRequestMetadata(key, url, titles, fetched_at, stale_after))
+            entries.append(
+                PageRequestMetadata(
+                    key,
+                    url,
+                    titles,
+                    fetched_at,
+                    stale_after,
+                    tuple(aliases_by_target.get(key, ())),
+                )
+            )
         return entries
+
+    def page_aliases(self, target_key: str) -> list[str]:
+        """Return cached alias titles that point to ``target_key``."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT json_extract(body, '$.from')
+                FROM content
+                WHERE key GLOB 'page-alias:*' AND json_extract(body, '$.target_key') = ?
+                ORDER BY fetched_at DESC, key
+                """,
+                (target_key,),
+            ).fetchall()
+        return [row[0] for row in rows if isinstance(row[0], str)]
 
     def stats(self, now: float | None = None) -> CacheStats:
         current = time.time() if now is None else now

@@ -1,6 +1,8 @@
 """The MediaWiki Action API: pages, sections, search, categories and the Bucket table pages."""
 
+import html
 import re
+from collections.abc import Sequence
 
 from osrs_lookup.errors import UpstreamError
 
@@ -110,7 +112,7 @@ def clean_search_results(data: dict) -> tuple[list[dict], int]:
             {
                 "title": hit["title"],
                 "pageid": hit.get("pageid"),
-                "snippet": _SEARCH_TAG.sub("", str(hit.get("snippet", ""))),
+                "snippet": html.unescape(_SEARCH_TAG.sub("", str(hit.get("snippet", "")))),
                 "timestamp": hit.get("timestamp"),
             }
         )
@@ -129,6 +131,41 @@ def _first_requested_title(title: str, aliases: dict) -> str:
             break
         current = previous
     return current
+
+
+def resolve_requested_titles(data: dict, requested: Sequence[str]) -> dict[str, str]:
+    """Map each requested title forward through normalization and redirects to its target title."""
+    query = data.get("query", {})
+    forward: dict[str, str] = {}
+    for entry in query.get("normalized", []) or []:
+        if isinstance(entry, dict) and entry.get("from") and entry.get("to"):
+            forward[str(entry["from"])] = str(entry["to"])
+    for entry in query.get("redirects", []) or []:
+        if isinstance(entry, dict) and entry.get("from") and entry.get("to"):
+            forward[str(entry["from"])] = str(entry["to"])
+    resolved: dict[str, str] = {}
+    for title in requested:
+        current = title
+        seen: set[str] = set()
+        while current in forward and current not in seen:
+            seen.add(current)
+            current = forward[current]
+        resolved[title] = current
+    return resolved
+
+
+def split_page_response(data: dict) -> list[tuple[str, dict]]:
+    """Unpack one page query response into one clean single-page response per returned page."""
+    query = data.get("query", {})
+    pages = query.get("pages", [])
+    if not isinstance(pages, list):
+        raise UpstreamError("the wiki API returned pages that are not a list")
+    unpacked: list[tuple[str, dict]] = []
+    for page in pages:
+        if not isinstance(page, dict) or "title" not in page:
+            raise UpstreamError("the wiki API returned a page without a title")
+        unpacked.append((page["title"], {"batchcomplete": True, "query": {"pages": [page]}}))
+    return unpacked
 
 
 def extract_pages(data: dict) -> tuple[list[dict], list[dict]]:
@@ -184,10 +221,12 @@ __all__ = [
     "extract_pages",
     "media_params",
     "page_params",
+    "resolve_requested_titles",
     "schema_params",
     "search_params",
     "section_params",
     "sections_params",
+    "split_page_response",
     "table_list_params",
     "table_to_title",
     "title_to_table",

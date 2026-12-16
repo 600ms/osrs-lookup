@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx2
 
-from osrs_lookup.cache import Cache
+from osrs_lookup.cache import Cache, CacheEntry
 from osrs_lookup.config import Settings
 from osrs_lookup.errors import GatewayError
 from osrs_lookup.etiquette import Gate
@@ -19,6 +19,17 @@ from osrs_lookup.models import Meta, iso_utc
 class FetchResult:
     data: Any
     meta: Meta
+
+
+@dataclass(frozen=True)
+class RawFetch:
+    data: Any
+    meta: Meta
+    url: str
+    fetched_at: float
+    etag: str | None = None
+    last_modified: str | None = None
+    not_modified: bool = False
 
 
 class Gateway:
@@ -125,10 +136,87 @@ class Gateway:
         meta.upstream_requests = upstream_requests
         return FetchResult(response.data, meta)
 
+    def read_fresh(self, entry: CacheEntry) -> FetchResult:
+        """Record a cache hit and return the cached entry."""
+        self.cache.bump("hits")
+        return FetchResult(entry.body, self._meta(entry, cached=True))
+
+    def serve_stale(
+        self, entry: CacheEntry, *, upstream_requests: int = 0, count_stale: bool = True
+    ) -> FetchResult:
+        """Return an expired cached entry after an upstream or budget failure."""
+        if count_stale:
+            self.cache.bump("stale_served")
+        meta = self._meta(entry, cached=True)
+        meta.stale = True
+        meta.upstream_requests = upstream_requests
+        return FetchResult(entry.body, meta)
+
+    def fetch_upstream(
+        self,
+        url: str,
+        *,
+        params: dict[str, str | int] | None = None,
+        mediawiki: bool = False,
+        validate: Callable[[Any], None] | None = None,
+        conditional_entry: CacheEntry | None = None,
+    ) -> RawFetch:
+        """Send one validated upstream request without writing a cache row itself.
+
+        Used when a lookup unpacks a batched response into multiple per-item cache rows.
+        Still counts a cache miss, uses conditional headers when revalidating a single
+        cached entry, and goes through the shared gate and client.
+        """
+        self.cache.bump("misses")
+        validators: dict[str, str] = {}
+        if conditional_entry is not None:
+            if conditional_entry.etag:
+                validators["If-None-Match"] = conditional_entry.etag
+            if conditional_entry.last_modified:
+                validators["If-Modified-Since"] = conditional_entry.last_modified
+
+        sent_before = self.client.requests_sent
+        response = self.client.get_json(url, params, mediawiki=mediawiki, extra_headers=validators)
+        if validate is not None and not response.not_modified:
+            validate(response.data)
+
+        upstream_requests = self.client.requests_sent - sent_before
+        now = self._clock()
+        if response.not_modified and conditional_entry is not None:
+            self.cache.touch(conditional_entry.key, now)
+            refreshed = self.cache.get(conditional_entry.key)
+            body = refreshed.body if refreshed is not None else conditional_entry.body
+            meta = self._meta(refreshed or conditional_entry, cached=True, fetched_at=now)
+            meta.upstream_requests = upstream_requests
+            return RawFetch(
+                data=body,
+                meta=meta,
+                url=conditional_entry.url,
+                fetched_at=now,
+                etag=conditional_entry.etag,
+                last_modified=conditional_entry.last_modified,
+                not_modified=True,
+            )
+
+        meta = Meta(cached=False, fetched_at=iso_utc(now), upstream_requests=upstream_requests)
+        return RawFetch(
+            data=response.data,
+            meta=meta,
+            url=self.url_for(url, params),
+            fetched_at=now,
+            etag=response.etag,
+            last_modified=response.last_modified,
+            not_modified=False,
+        )
+
+    @staticmethod
+    def url_for(url: str, params: dict[str, str | int] | None = None) -> str:
+        return str(httpx2.URL(url, params=params or {}))
+
     @staticmethod
     def _meta(entry: Any, *, cached: bool, fetched_at: float | None = None) -> Meta:
         when = fetched_at if fetched_at is not None else (entry.fetched_at if entry else None)
         return Meta(cached=cached, fetched_at=iso_utc(when) if when is not None else None)
 
 
-__all__ = ["FetchResult", "Gateway"]
+__all__ = ["FetchResult", "Gateway", "RawFetch"]

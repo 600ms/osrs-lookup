@@ -61,11 +61,11 @@ A human at a terminal can raise the budget for one run with `--max-requests`. No
 | `page <title...>` | `osrs_page` | MediaWiki `action=query`, titles batched | 12 h |
 | `bucket ...` | `osrs_bucket` | Bucket query API (best effort) | 12 h, or 24 h for the table inventory |
 | `cache stats` | `osrs_cache_stats` | none | |
-| `cache inspect <key>` | `osrs_cache_inspect` | none | |
+| `cache inspect <key> [--title <title>]` | `osrs_cache_inspect` | none | |
 | `cache find <title>` | `osrs_cache_find` | none | |
 | `cache clear` | not registered | none | |
 
-- **`page`** accepts several titles and batches them, so callers never need to loop over titles one request at a time. Options select extracts, wikitext, revision identifiers, a section list, one section, or image metadata. A page whose plain-text extract is empty (template-wrapped pages) carries a hint pointing at `--wikitext` and `--sections`.
+- **`page`** accepts several titles and batches them, so callers never need to loop over titles one request at a time. Each fetched page is unpacked and cached individually by canonical title and read mode (with alias pointers for normalized or redirected titles), so later single-title or overlapping batch lookups in the same mode hit the cache. Options select extracts, wikitext, revision identifiers, a section list, one section, or image metadata. A page whose plain-text extract is empty (template-wrapped pages) carries a hint pointing at `--wikitext` and `--sections`.
 - **`bucket`** takes a raw query or structured flags (`--from`, `--select`, `--where`, `--join`, `--order-by`, `--limit`, `--offset`), or a query read from a file or standard input with `--query-file -`. `--select`, `--where` and `--join` can be repeated. `--list` returns the table inventory and `--describe <table>` returns a table's fields.
 - **Structured flags are compiled, not passed through.** Only lowercase table and field names are accepted. A condition value that is a bare number is sent as a number. Every other value becomes an escaped string literal, so input cannot end the literal early.
 - **Check field names first.** A table's fields are not guessable. For example, the item table is `infobox_item` and names an item in `item_name`.
@@ -124,7 +124,7 @@ Every command returns one JSON object, in `--json` output and in MCP `structured
 - When the upstream fails or the budget is spent and an expired entry exists, the expired answer is served and marked `stale: true`.
 - An answer the upstream delivered with an error inside it is never stored, so a failed lookup is retried on the next call.
 - Each entry records the full request URL, so `cache inspect` shows which request produced it.
-- `cache find <title>` searches locally cached page responses by requested or resolved title, ignoring case and treating underscores as spaces. It returns matching keys, titles, read modes, fetch times and freshness in newest-first order. It returns at most ten entries by default (up to fifty with `--limit`); use `cache inspect <key>` for the body. A matching cached response can still contain a redirect or a missing page.
+- `cache find <title>` searches locally cached page responses by requested, aliased or resolved title, ignoring case and treating underscores as spaces. It returns matching keys, all titles stored in each entry (`titles`), the matching titles (`matched_titles`), read modes, fetch times and freshness in newest-first order. It returns at most ten entries by default (up to fifty with `--limit`). Use `cache inspect <key>` for the raw cached entry, or `cache inspect <key> --title <title>` to extract one normalized page record (including from older multi-page batch entries). A matching cached response can still contain a redirect or a missing page.
 
 ## MCP contract
 
@@ -167,11 +167,11 @@ Each rule has a test in `tests/`. Tests inject a mock transport, so they never c
 | `cache clear` leaves limiter and budget rows untouched | `tests/test_cache.py`, `tests/test_cli.py` |
 | A single-page Bucket failure falls back to the page and reports what it cost; a multi-row failure returns `bucket_unavailable` without opening a page | `tests/test_bucket.py` |
 | Bucket input cannot break out of a string literal, and only a plain name is accepted | `tests/test_bucket.py` |
-| Forty-five titles are fetched in three batched requests | `tests/test_lookups.py` |
+| Forty-five titles are fetched in three batched requests, and batched pages hit individually on later reads | `tests/test_lookups.py` |
 | Each source is refetched after its own cache lifetime and not before | `tests/test_lookups.py` |
 | An id-only price lookup does not also fetch the item mapping | `tests/test_lookups.py` |
 | Each exit code is returned for the condition that causes it | `tests/test_cli.py` |
-| The command line refuses to run without a contact, in a real process | `tests/test_cli.py` |
+| The command line refuses to run without a contact, in a real process, and writes UTF-8 cleanly even on non-UTF-8 standard streams | `tests/test_cli.py` |
 | Every MCP result validates against its declared schema | `tests/test_server.py` |
 | The server registers its tools in a fixed order, with read-only and non-destructive annotations | `tests/test_server.py` |
 | A failed tool call returns the failure envelope, with terminal errors marked not retryable | `tests/test_server.py` |

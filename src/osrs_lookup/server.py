@@ -264,9 +264,18 @@ def _register(server: MCPServer, runner: _Runner) -> None:
     @server.tool(name="osrs_cache_inspect", annotations=TOOL_ANNOTATIONS)
     def cache_inspect(
         key: Annotated[str, Field(description="Exact cache key, e.g. prices:latest.")],
+        title: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional page title to extract one normalized page record "
+                    "from a cached page entry instead of the raw body."
+                )
+            ),
+        ] = None,
     ) -> ENVELOPE_RESULT:
-        """Show one cache entry: its request URL, age, validators and cached body."""
-        return runner(lookups.cache_inspect, render.cache_inspect, key=key)
+        """Show one cache entry, or one normalized page record when title is given."""
+        return runner(lookups.cache_inspect, render.cache_inspect, key=key, title=title)
 
     @server.tool(
         name="osrs_cache_find",

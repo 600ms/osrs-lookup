@@ -17,8 +17,12 @@ import httpx2
 import pytest
 from typer.testing import CliRunner
 
+from osrs_lookup import __version__
+from osrs_lookup.cache import Cache
 from osrs_lookup.cli import app
 from osrs_lookup.models import Envelope
+from osrs_lookup.sources import WIKI_API, cache_key
+from osrs_lookup.sources import mediawiki as wiki
 from tests.conftest import TEST_USER_AGENT
 from tests.shapes import (
     BUCKET_ROW,
@@ -461,10 +465,27 @@ def test_cache_find_returns_a_key_that_cache_inspect_can_read(cli: CliClient) ->
     envelope = json_envelope(result)
     entry = envelope.data["entries"][0]
     assert entry["mode"] == "intro" and "body" not in entry
+    assert entry["titles"] == ["Raw lobster"]
+    assert entry["matched_titles"] == ["Raw lobster"]
     assert envelope.meta.upstream_requests == 0
 
     inspected = route_and_run(cli, router, "cache", "inspect", entry["key"], "--json")
     assert inspected.exit_code == 0 and "A crustacean" in inspected.stdout
+
+    extracted = route_and_run(
+        cli, router, "cache", "inspect", entry["key"], "--title", "raw_lobster", "--json"
+    )
+    assert extracted.exit_code == 0
+    extracted_data = json_envelope(extracted).data
+    assert "body" not in extracted_data
+    assert extracted_data["page"]["title"] == "Raw lobster"
+    assert extracted_data["page"]["extract"] == "A crustacean"
+
+    rendered = route_and_run(
+        cli, router, "cache", "inspect", entry["key"], "--title", "Raw lobster"
+    )
+    assert rendered.exit_code == 0
+    assert "Raw lobster" in rendered.stdout and "A crustacean" in rendered.stdout
     assert len(router.requests) == 1
 
 
@@ -546,6 +567,24 @@ def test_unknown_command_exits_2() -> None:
     assert result.exit_code == 2
 
 
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_version_flag_prints_package_version_without_contact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    def build(settings: object):
+        raise AssertionError("--version must not build a gateway")
+
+    monkeypatch.setattr("osrs_lookup.cli.Gateway", build)
+    env = _blanked_env()
+    env["APPDATA"] = str(tmp_path / "appdata")
+    env["LOCALAPPDATA"] = str(tmp_path / "localappdata")
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg-config")
+    env["XDG_CACHE_HOME"] = str(tmp_path / "xdg-cache")
+    result = CliRunner().invoke(app, [flag], env=env, catch_exceptions=False)
+    assert result.exit_code == 0
+    assert result.stdout.strip() == f"osrs-lookup {__version__}"
+
+
 # -- no injection: the tool refuses before any request ----------------------------
 
 
@@ -573,3 +612,92 @@ def test_subprocess_refuses_without_contact(tmp_path: Path) -> None:
     )
     assert result.returncode == 2
     assert "no contact is configured" in result.stderr
+
+
+@pytest.mark.parametrize("io_encoding", ["cp1252", None])
+def test_subprocess_writes_non_cp1252_unicode_in_json_and_text_modes(
+    tmp_path: Path, io_encoding: str | None
+) -> None:
+    """Piped stdout/stderr must emit UTF-8 cleanly even when the platform defaults to cp1252."""
+    cache_path = tmp_path / "cache.db"
+    title = "Unicode test page"
+    wikitext = "Word joiner:\u2060 arrow:\u2192 geq:\u2265 diamond:\U0001f4a0"
+    key = cache_key("page", True, False, False, title)
+    url = str(
+        httpx2.URL(
+            WIKI_API,
+            params=wiki.page_params([title], wikitext=True, intro=False, imageinfo=False),
+        )
+    )
+    cache = Cache(cache_path)
+    try:
+        cache.put(
+            key,
+            url,
+            pages(wiki_page(title, wikitext=wikitext)),
+            fetched_at=10_000_000_000.0,
+            ttl_seconds=43_200,
+            content_type="application/json",
+        )
+    finally:
+        cache.close()
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("OSRS_LOOKUP_")
+    }
+    appdata = tmp_path / "subprocess-appdata"
+    local = tmp_path / "subprocess-localappdata"
+    appdata.mkdir()
+    local.mkdir()
+    env.update(
+        {
+            "OSRS_LOOKUP_USER_AGENT": TEST_USER_AGENT,
+            "OSRS_LOOKUP_CACHE": str(cache_path),
+            "OSRS_LOOKUP_MAX_REQUESTS": "20",
+            "APPDATA": str(appdata),
+            "LOCALAPPDATA": str(local),
+            "XDG_CONFIG_HOME": str(tmp_path / "subprocess-xdg-config"),
+            "XDG_CACHE_HOME": str(tmp_path / "subprocess-xdg-cache"),
+        }
+    )
+    if io_encoding is None:
+        env.pop("PYTHONIOENCODING", None)
+        env.pop("PYTHONUTF8", None)
+    else:
+        env["PYTHONIOENCODING"] = io_encoding
+        env["PYTHONUTF8"] = "0"
+
+    base_cmd = [sys.executable, "-c", "from osrs_lookup.cli import app; app()"]
+
+    json_proc = subprocess.run(
+        [*base_cmd, "page", title, "--wikitext", "--json"],
+        capture_output=True,
+        env=env,
+        check=False,
+        timeout=120,
+    )
+    assert json_proc.returncode == 0, json_proc.stderr.decode("utf-8", errors="replace")
+    envelope = Envelope.model_validate_json(json_proc.stdout.decode("utf-8").strip())
+    assert envelope.data["pages"][0]["wikitext"] == wikitext
+
+    text_proc = subprocess.run(
+        [*base_cmd, "page", title, "--wikitext"],
+        capture_output=True,
+        env=env,
+        check=False,
+        timeout=120,
+    )
+    assert text_proc.returncode == 0, text_proc.stderr.decode("utf-8", errors="replace")
+    assert wikitext in text_proc.stdout.decode("utf-8")
+
+    inspect_proc = subprocess.run(
+        [*base_cmd, "cache", "inspect", key, "--title", title],
+        capture_output=True,
+        env=env,
+        check=False,
+        timeout=120,
+    )
+    assert inspect_proc.returncode == 0, inspect_proc.stderr.decode("utf-8", errors="replace")
+    assert wikitext in inspect_proc.stdout.decode("utf-8")

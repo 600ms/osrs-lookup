@@ -8,7 +8,7 @@ from typing import Any
 
 import typer
 
-from osrs_lookup import lookups, render
+from osrs_lookup import __version__, lookups, render
 from osrs_lookup import skill as skill_module
 from osrs_lookup.config import load_settings
 from osrs_lookup.errors import (
@@ -30,6 +30,42 @@ app = typer.Typer(
 )
 cache = typer.Typer(help="Find, inspect and clear cached responses.", no_args_is_help=True)
 app.add_typer(cache, name="cache")
+
+
+def _configure_stdio() -> None:
+    """Reconfigure non-UTF-8 text streams so piped output on Windows never crashes on Unicode."""
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("_", "-")
+        if encoding == "utf-8":
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        _configure_stdio()
+        print(f"osrs-lookup {__version__}")
+        raise typer.Exit(EXIT_OK)
+
+
+@app.callback()
+def _cli_callback(
+    version: bool = typer.Option(
+        False,
+        "-V",
+        "--version",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show the package version and exit.",
+    ),
+) -> None:
+    """Prepare standard streams before any command runs."""
+    _configure_stdio()
 
 
 @dataclass(frozen=True)
@@ -89,6 +125,7 @@ def lookup_options(fn):
 
 def emit(envelope: Envelope, as_json: bool, renderer: Renderer) -> int:
     """Print the result and return the process exit code."""
+    _configure_stdio()
     if as_json:
         print(envelope.model_dump_json())
     elif envelope.ok:
@@ -335,12 +372,17 @@ def cache_stats(
 @cache.command("inspect")
 def cache_inspect(
     key: str,
+    title: str | None = typer.Option(
+        None,
+        "--title",
+        help="Extract one normalized page record by title from a cached page entry.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Print a JSON envelope."),
 ) -> None:
-    """Show one cache entry."""
+    """Show one cache entry, or extract one normalized page record with --title."""
     run(
         Call(json_output, False, None),
-        lambda g: lookups.cache_inspect(g, key),
+        lambda g: lookups.cache_inspect(g, key, title=title),
         render.cache_inspect,
     )
 
@@ -430,6 +472,7 @@ def skill(
 
 
 def main() -> None:
+    _configure_stdio()
     app()
 
 

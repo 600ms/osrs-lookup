@@ -179,7 +179,15 @@ def test_the_cache_tools_read_without_a_request(tmp_path, clock) -> None:
     assert entry["data"]["body"] == MAPPING
     found = structured_success(call(server, "osrs_cache_find", {"title": "raw lobster"}))
     assert found["data"]["entries"][0]["mode"] == "intro"
+    assert found["data"]["entries"][0]["titles"] == ["Raw lobster"]
+    assert found["data"]["entries"][0]["matched_titles"] == ["Raw lobster"]
     assert found["meta"]["upstream_requests"] == 0
+    page_key = found["data"]["entries"][0]["key"]
+    extracted = structured_success(
+        call(server, "osrs_cache_inspect", {"key": page_key, "title": "raw_lobster"})
+    )
+    assert "body" not in extracted["data"]
+    assert extracted["data"]["page"]["title"] == "Raw lobster"
     assert len(router.requests) == sent
 
 

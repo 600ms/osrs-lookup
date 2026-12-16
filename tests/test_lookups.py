@@ -27,7 +27,8 @@ from osrs_lookup.lookups import (
     search,
 )
 from osrs_lookup.models import Envelope, iso_utc
-from osrs_lookup.sources import TTL_SECONDS, cache_key
+from osrs_lookup.sources import TTL_SECONDS, WIKI_API, cache_key
+from osrs_lookup.sources import mediawiki as wiki
 from tests.conftest import Clock
 from tests.shapes import (
     ABYSSAL_WHIP,
@@ -645,6 +646,27 @@ def test_search_strips_html_tags_from_snippets_and_reports_total_hits(make_route
     assert result.data["total_hits"] == 1234
 
 
+def test_search_unescapes_html_entities_after_stripping_tags(make_routed) -> None:
+    gateway, router, _ = make_routed()
+    router.on(
+        "list=search",
+        search_result(
+            hit(
+                "Dragon claws",
+                snippet=(
+                    '<span class="searchmatch">Dragon</span>&#039;s '
+                    "&quot;claw&quot; &amp; &lt;3&gt;"
+                ),
+            ),
+            total=1,
+        ),
+    )
+
+    result = search(gateway, "dragon claws")
+
+    assert result.data["results"][0]["snippet"] == 'Dragon\'s "claw" & <3>'
+
+
 def test_a_category_without_a_prefix_gets_the_category_prefix(make_routed) -> None:
     gateway, router, _ = make_routed()
     router.on("list=categorymembers", category_members("Lobster"))
@@ -717,9 +739,7 @@ def test_cache_stats_reports_the_cache_and_budget_dictionaries_with_the_budget_u
     assert result.data["budget"]["used"] == len(router.requests)
 
 
-def test_cache_find_locates_old_batched_responses_by_requested_or_resolved_title(
-    make_routed,
-) -> None:
+def test_batched_pages_cache_individually_by_canonical_title_and_alias(make_routed) -> None:
     gateway, router, clock = make_routed(max_requests=1)
     router.on(
         "extracts",
@@ -730,22 +750,51 @@ def test_cache_find_locates_old_batched_responses_by_requested_or_resolved_title
         ),
     )
     fetched_at = iso_utc(clock())
-    page(gateway, ["Whip alias", "Raw lobster"], intro=True)
+    batched = page(gateway, ["Whip alias", "Raw lobster"], intro=True)
+    assert [record["title"] for record in batched.data["pages"]] == ["Abyssal whip", "Raw lobster"]
+    assert batched.data["pages"][0]["requested_as"] == "Whip alias"
+    assert len(router.requests) == 1
+
+    # Budget is now spent, yet individual reads in the same mode hit the unpacked entries.
+    canonical_hit = page(gateway, ["Abyssal whip"], intro=True)
+    assert canonical_hit.meta.cached is True and canonical_hit.meta.upstream_requests == 0
+    assert canonical_hit.data["pages"][0]["title"] == "Abyssal whip"
+    assert "requested_as" not in canonical_hit.data["pages"][0]
+
+    alias_hit = page(gateway, ["Whip alias"], intro=True)
+    assert alias_hit.meta.cached is True and alias_hit.meta.upstream_requests == 0
+    assert alias_hit.data["pages"][0]["title"] == "Abyssal whip"
+    assert alias_hit.data["pages"][0]["requested_as"] == "Whip alias"
+
+    other_hit = page(gateway, ["Raw lobster"], intro=True)
+    assert other_hit.meta.cached is True and other_hit.meta.upstream_requests == 0
+    assert other_hit.data["pages"][0]["extract"] == "Another page"
+
+    # A different read mode still caches separately and trips the spent budget.
     with pytest.raises(BudgetExhaustedError):
-        page(gateway, ["Abyssal whip"], intro=True)
+        page(gateway, ["Abyssal whip"], wikitext=True)
 
     result = cache_find(gateway, "ABYSSAL_whip")
     entry = result.data["entries"][0]
     assert entry == {
-        "key": cache_key("page", False, True, False, "Raw lobster", "Whip alias"),
+        "key": cache_key("page", False, True, False, "Abyssal whip"),
         "titles": ["Abyssal whip"],
+        "matched_titles": ["Abyssal whip"],
         "mode": "intro",
         "fetched_at": fetched_at,
         "fresh": True,
     }
-    assert result.meta.cached and result.meta.upstream_requests == 0
-    assert cache_find(gateway, "alias").data["entries"][0]["key"] == entry["key"]
+    alias_find = cache_find(gateway, "alias").data["entries"][0]
+    assert alias_find["key"] == entry["key"]
+    assert alias_find["titles"] == ["Abyssal whip"]
+    assert alias_find["matched_titles"] == ["Whip alias"]
     assert cache_find(gateway, "missing title").data["entries"] == []
+
+    # Inspecting the unpacked canonical entry by alias or canonical title works cleanly.
+    inspected_alias = cache_inspect(gateway, entry["key"], title="Whip alias")
+    assert inspected_alias.data["page"]["title"] == "Abyssal whip"
+    assert inspected_alias.data["page"]["requested_as"] == "Whip alias"
+    assert inspected_alias.data["page"]["extract"] == "An old extract"
 
     clock.advance(TTL_SECONDS["page"])
     assert cache_find(gateway, "abyssal whip").data["entries"][0]["fresh"] is False
@@ -753,6 +802,151 @@ def test_cache_find_locates_old_batched_responses_by_requested_or_resolved_title
     assert inspected.data["fresh"] is False
     assert inspected.data["body"]["query"]["pages"][0]["extract"] == "An old extract"
     assert len(router.requests) == 1
+
+
+def test_overlapping_batch_fetches_only_uncached_titles_and_preserves_order(make_routed) -> None:
+    gateway, router, _ = make_routed()
+    router.on_raw("extracts", page_answer_from_request)
+
+    first = page(gateway, ["Raw lobster"])
+    assert first.meta.upstream_requests == 1
+
+    second = page(gateway, ["Dragon claws", "Raw lobster", "Abyssal whip"])
+    assert len(router.requests) == 2
+    assert router.requests[1].url.params["titles"] == "Dragon claws|Abyssal whip"
+    assert [record["title"] for record in second.data["pages"]] == [
+        "Dragon claws",
+        "Raw lobster",
+        "Abyssal whip",
+    ]
+    assert second.meta.cached is False and second.meta.upstream_requests == 1
+
+
+def test_expired_unpacked_pages_serve_stale_when_upstream_fails(make_routed) -> None:
+    gateway, router, clock = make_routed()
+    fail = False
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if fail:
+            return httpx2.Response(500, json={})
+        return page_answer_from_request(request)
+
+    router.on_raw("extracts", handler)
+    page(gateway, ["Abyssal whip", "Raw lobster"])
+
+    clock.advance(TTL_SECONDS["page"] + 1)
+    fail = True
+
+    stale = page(gateway, ["Abyssal whip", "Raw lobster"])
+    assert stale.meta.stale is True and stale.meta.cached is True
+    assert [record["title"] for record in stale.data["pages"]] == ["Abyssal whip", "Raw lobster"]
+
+
+def test_single_title_revalidates_with_304_not_modified(make_routed) -> None:
+    gateway, router, clock = make_routed()
+    calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx2.Response(
+                200,
+                json=pages(wiki_page("Lobster", extract="Fresh text")),
+                headers={"ETag": '"rev-1"'},
+            )
+        assert request.headers.get("If-None-Match") == '"rev-1"'
+        return httpx2.Response(304)
+
+    router.on_raw("extracts", handler)
+    first = page(gateway, ["Lobster"])
+    assert first.meta.cached is False and first.meta.upstream_requests == 1
+
+    clock.advance(TTL_SECONDS["page"] + 1)
+    second = page(gateway, ["Lobster"])
+    assert second.meta.cached is True and second.meta.upstream_requests == 1
+    assert second.data["pages"][0]["extract"] == "Fresh text"
+
+    # Renewed TTL serves from cache without another upstream request.
+    third = page(gateway, ["Lobster"])
+    assert third.meta.cached is True and third.meta.upstream_requests == 0
+    assert calls == 2
+
+
+def test_cache_find_and_inspect_handle_legacy_multipage_batch_entries(make_routed) -> None:
+    gateway, _, clock = make_routed()
+    batch_key = cache_key("page", False, True, False, "Raw lobster", "Whip alias")
+    batch_url = str(
+        httpx2.URL(
+            WIKI_API,
+            params=wiki.page_params(
+                ["Whip alias", "Raw lobster"], wikitext=False, intro=True, imageinfo=False
+            ),
+        )
+    )
+    batch_body = pages(
+        wiki_page("Abyssal whip", extract="An old extract"),
+        wiki_page("Raw lobster", extract="Another page"),
+        redirects=[{"from": "Whip alias", "to": "Abyssal whip"}],
+    )
+    fetched_at = iso_utc(clock())
+    gateway.cache.put(
+        batch_key,
+        batch_url,
+        batch_body,
+        fetched_at=clock(),
+        ttl_seconds=TTL_SECONDS["page"],
+        content_type="application/json",
+    )
+
+    found = cache_find(gateway, "lobster")
+    assert found.data["entries"] == [
+        {
+            "key": batch_key,
+            "titles": ["Abyssal whip", "Raw lobster"],
+            "matched_titles": ["Raw lobster"],
+            "mode": "intro",
+            "fetched_at": fetched_at,
+            "fresh": True,
+        }
+    ]
+    rendered_find = render.cache_find(found.data, found.meta)
+    assert "Abyssal whip, Raw lobster" in rendered_find
+
+    # Extracting the second page by title returns Raw lobster, never pages[0] (Abyssal whip).
+    extracted = cache_inspect(gateway, batch_key, title="raw_lobster")
+    assert "body" not in extracted.data
+    assert extracted.data["page"]["title"] == "Raw lobster"
+    assert extracted.data["page"]["extract"] == "Another page"
+    rendered_inspect = render.cache_inspect(extracted.data, extracted.meta)
+    assert "Raw lobster" in rendered_inspect and "Another page" in rendered_inspect
+
+    by_alias = cache_inspect(gateway, batch_key, title="Whip alias")
+    assert by_alias.data["page"]["title"] == "Abyssal whip"
+    assert by_alias.data["page"]["requested_as"] == "Whip alias"
+
+    with pytest.raises(UsageError, match="Abyssal whip, Raw lobster"):
+        cache_inspect(gateway, batch_key, title="Dragon claws")
+
+
+def test_cache_inspect_title_supports_parse_entries_and_rejects_non_pages(make_routed) -> None:
+    gateway, router, _ = make_routed()
+    router.on("action=parse", parsed("Lobster", wikitext="* raw lobster"))
+    router.on("list=search", search_result(hit("Lobster")))
+    page(gateway, ["Lobster"], section=2)
+    search(gateway, "lobster")
+
+    section_key = cache_key("page:section", "Lobster", 2)
+    extracted = cache_inspect(gateway, section_key, title="lobster")
+    assert extracted.data["page"] == {
+        "title": "Lobster",
+        "section": 2,
+        "wikitext": "* raw lobster",
+    }
+    assert "Section 2 of Lobster" in render.cache_inspect(extracted.data, extracted.meta)
+
+    with pytest.raises(UsageError, match="not a cached page response"):
+        cache_inspect(gateway, cache_key("search", "lobster", 10), title="Lobster")
 
 
 def test_cache_find_limits_responses_newest_first_and_excludes_non_page_entries(
