@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
+from osrs_lookup.cache import CacheEntry
 from osrs_lookup.errors import (
     BucketUnavailableError,
     GatewayError,
@@ -230,6 +231,49 @@ def category(
 # -- pages -----------------------------------------------------------------------
 
 
+def _page_cache_key(title: str, *, wikitext: bool, intro: bool, imageinfo: bool) -> str:
+    return cache_key("page", wikitext, intro, imageinfo, title)
+
+
+def _page_alias_key(title: str, *, wikitext: bool, intro: bool, imageinfo: bool) -> str:
+    return cache_key("page-alias", wikitext, intro, imageinfo, title)
+
+
+def _lookup_cached_page(
+    gateway: Gateway,
+    title: str,
+    *,
+    wikitext: bool,
+    intro: bool,
+    imageinfo: bool,
+) -> tuple[CacheEntry | None, str | None, str | None]:
+    """Return ``(entry, requested_as, alias_key)`` for one cached page if present."""
+    entry = gateway.cache.get(
+        _page_cache_key(title, wikitext=wikitext, intro=intro, imageinfo=imageinfo)
+    )
+    if entry is not None:
+        return entry, None, None
+    alias_key = _page_alias_key(title, wikitext=wikitext, intro=intro, imageinfo=imageinfo)
+    alias = gateway.cache.get(alias_key)
+    if alias is not None and isinstance(alias.body, dict):
+        target_key = alias.body.get("target_key")
+        if isinstance(target_key, str):
+            target = gateway.cache.get(target_key)
+            if target is not None:
+                return target, title, alias_key
+    return None, None, None
+
+
+def _extract_single_record(body: dict, requested_as: str | None = None) -> dict | None:
+    found, _ = wiki.extract_pages(body)
+    if not found:
+        return None
+    record = dict(found[0])
+    if requested_as is not None and requested_as != record["title"]:
+        record["requested_as"] = requested_as
+    return record
+
+
 def page(
     gateway: Gateway,
     titles: Sequence[str],
@@ -256,20 +300,139 @@ def page(
         _require(section >= 0, "--section must be 0 or greater")
         return _section(gateway, title, section, tally, refresh)
 
-    records: list[dict] = []
-    for chunk in _chunks(cleaned, wiki.MAX_TITLES_PER_QUERY):
-        result = gateway.fetch(
-            cache_key("page", wikitext, intro, imageinfo, *sorted(chunk)),
-            WIKI_API,
-            ttl_seconds=TTL_SECONDS["page"],
-            params=wiki.page_params(chunk, wikitext=wikitext, intro=intro, imageinfo=imageinfo),
-            mediawiki=True,
-            refresh=refresh,
-            validate=wiki.check_media_response,
+    now = gateway._clock()
+    cached_entries: dict[str, tuple[CacheEntry, str | None, str | None]] = {}
+    records_by_requested: dict[str, dict] = {}
+    to_fetch: list[str] = []
+
+    for title in cleaned:
+        entry, alias_from, alias_key = _lookup_cached_page(
+            gateway, title, wikitext=wikitext, intro=intro, imageinfo=imageinfo
         )
-        tally.add(result)
-        found, _ = wiki.extract_pages(result.data)
-        records.extend(found)
+        if entry is not None:
+            cached_entries[title] = (entry, alias_from, alias_key)
+        if not refresh and entry is not None and entry.stale_after > now:
+            record = _extract_single_record(entry.body, alias_from)
+            if record is not None:
+                tally.add(gateway.read_fresh(entry))
+                records_by_requested[title] = record
+                continue
+        to_fetch.append(title)
+
+    extra_records: list[dict] = []
+    for chunk in _chunks(to_fetch, wiki.MAX_TITLES_PER_QUERY):
+        conditional_entry = None
+        conditional_alias_key = None
+        if len(chunk) == 1 and chunk[0] in cached_entries:
+            conditional_entry, _, conditional_alias_key = cached_entries[chunk[0]]
+        params = wiki.page_params(chunk, wikitext=wikitext, intro=intro, imageinfo=imageinfo)
+        sent_before = gateway.client.requests_sent
+        try:
+            raw = gateway.fetch_upstream(
+                WIKI_API,
+                params=params,
+                mediawiki=True,
+                validate=wiki.check_media_response,
+                conditional_entry=conditional_entry,
+            )
+        except GatewayError:
+            if not all(title in cached_entries for title in chunk):
+                raise
+            failed_requests = gateway.client.requests_sent - sent_before
+            for index, title in enumerate(chunk):
+                entry, alias_from, _ = cached_entries[title]
+                stale_result = gateway.serve_stale(
+                    entry,
+                    upstream_requests=failed_requests if index == 0 else 0,
+                    count_stale=index == 0,
+                )
+                tally.add(stale_result)
+                record = _extract_single_record(stale_result.data, alias_from)
+                if record is not None:
+                    records_by_requested[title] = record
+            continue
+
+        if raw.not_modified:
+            if conditional_alias_key is not None:
+                gateway.cache.touch(conditional_alias_key, raw.fetched_at)
+            tally.add(FetchResult(raw.data, raw.meta))
+            single_title = chunk[0]
+            _, alias_from, _ = cached_entries[single_title]
+            record = _extract_single_record(raw.data, alias_from)
+            if record is not None:
+                records_by_requested[single_title] = record
+            continue
+
+        tally.add(FetchResult(raw.data, raw.meta))
+        resolved = wiki.resolve_requested_titles(raw.data, chunk)
+        unpacked = wiki.split_page_response(raw.data)
+        by_canonical: dict[str, dict] = {}
+        canonical_keys: dict[str, str] = {}
+        for canonical_title, single_body in unpacked:
+            canonical_key = _page_cache_key(
+                canonical_title, wikitext=wikitext, intro=intro, imageinfo=imageinfo
+            )
+            single_params = wiki.page_params(
+                [canonical_title], wikitext=wikitext, intro=intro, imageinfo=imageinfo
+            )
+            keep_validators = len(chunk) == 1 and canonical_title == chunk[0]
+            gateway.cache.put(
+                canonical_key,
+                gateway.url_for(WIKI_API, single_params),
+                single_body,
+                fetched_at=raw.fetched_at,
+                ttl_seconds=TTL_SECONDS["page"],
+                content_type="application/json",
+                etag=raw.etag if keep_validators else None,
+                last_modified=raw.last_modified if keep_validators else None,
+            )
+            canonical_keys[canonical_title] = canonical_key
+            extracted = _extract_single_record(single_body)
+            if extracted is not None:
+                by_canonical[canonical_title] = extracted
+
+        matched_canonicals: set[str] = set()
+        for req_title in chunk:
+            target_title = resolved.get(req_title, req_title)
+            if target_title in by_canonical:
+                matched_canonicals.add(target_title)
+                record = dict(by_canonical[target_title])
+                if req_title != target_title:
+                    record["requested_as"] = req_title
+                    alias_params = wiki.page_params(
+                        [req_title], wikitext=wikitext, intro=intro, imageinfo=imageinfo
+                    )
+                    gateway.cache.put(
+                        _page_alias_key(
+                            req_title, wikitext=wikitext, intro=intro, imageinfo=imageinfo
+                        ),
+                        gateway.url_for(WIKI_API, alias_params),
+                        {
+                            "target_key": canonical_keys[target_title],
+                            "from": req_title,
+                            "to": target_title,
+                        },
+                        fetched_at=raw.fetched_at,
+                        ttl_seconds=TTL_SECONDS["page"],
+                        content_type="application/json",
+                    )
+                records_by_requested[req_title] = record
+
+        for canonical_title, record in by_canonical.items():
+            if canonical_title not in matched_canonicals:
+                extra_records.append(record)
+
+    records: list[dict] = []
+    emitted_canonicals: set[str] = set()
+    for title in cleaned:
+        record = records_by_requested.get(title)
+        if record is not None and record["title"] not in emitted_canonicals:
+            emitted_canonicals.add(record["title"])
+            records.append(record)
+    for record in extra_records:
+        if record["title"] not in emitted_canonicals:
+            emitted_canonicals.add(record["title"])
+            records.append(record)
     return Envelope.success({"pages": records}, tally.meta())
 
 
@@ -538,12 +701,12 @@ def cache_stats(gateway: Gateway) -> Envelope:
     return Envelope.success(data, Meta(cached=True))
 
 
-def cache_inspect(gateway: Gateway, key: str) -> Envelope:
+def cache_inspect(gateway: Gateway, key: str, *, title: str | None = None) -> Envelope:
     entry = gateway.cache.get(key)
     if entry is None:
         raise UsageError(f"no cache entry named {key!r}")
     remaining = entry.seconds_remaining(now=gateway._clock())
-    data = {
+    data: dict[str, object] = {
         "key": entry.key,
         "url": entry.url,
         "fetched_at": entry.fetched_at,
@@ -552,9 +715,94 @@ def cache_inspect(gateway: Gateway, key: str) -> Envelope:
         "fresh": remaining > 0,
         "etag": entry.etag,
         "last_modified": entry.last_modified,
-        "body": entry.body,
     }
+    if title is None:
+        data["body"] = entry.body
+        return Envelope.success(data, Meta(cached=True))
+    data["page"] = _extract_cached_page(gateway, entry, title)
     return Envelope.success(data, Meta(cached=True))
+
+
+def _extract_cached_page(gateway: Gateway, entry: CacheEntry, title: str) -> dict:
+    needle = _fold_title(title)
+    _require(needle, "cache inspect --title needs a page title")
+    if not entry.key.startswith("page:") or not isinstance(entry.body, dict):
+        raise UsageError(f"cache entry {entry.key!r} is not a cached page response")
+
+    params = parse_qs(urlsplit(entry.url).query)
+    if "parse" in entry.body and isinstance(entry.body["parse"], dict):
+        parsed = entry.body["parse"]
+        parsed_title = str(parsed.get("title") or "")
+        requested_page = params.get("page", [""])[0]
+        candidates = [name for name in (parsed_title, requested_page) if name]
+        if not any(_fold_title(name) == needle for name in candidates):
+            available = ", ".join(_unique(candidates)) or "(none)"
+            raise UsageError(
+                f"no page titled {title!r} in cache entry {entry.key!r}; "
+                f"available titles: {available}"
+            )
+        if "sections" in parsed:
+            sections = [
+                {
+                    "index": item.get("index"),
+                    "line": item.get("line"),
+                    "level": item.get("level"),
+                    "from_title": item.get("fromtitle"),
+                }
+                for item in parsed.get("sections", [])
+            ]
+            return {
+                "title": parsed_title or requested_page,
+                "pageid": parsed.get("pageid"),
+                "sections": sections,
+            }
+        raw_section = params.get("section", [None])[0]
+        section_value: int | str | None = (
+            int(raw_section)
+            if isinstance(raw_section, str) and raw_section.isdigit()
+            else raw_section
+        )
+        return {
+            "title": parsed_title or requested_page,
+            "section": section_value,
+            "wikitext": parsed.get("wikitext"),
+        }
+
+    if "query" not in entry.body:
+        raise UsageError(f"cache entry {entry.key!r} is not a cached page response")
+
+    records, _ = wiki.extract_pages(entry.body)
+    requested_titles = _unique(params.get("titles", [""])[0].split("|"))
+    resolved = wiki.resolve_requested_titles(entry.body, requested_titles)
+    stored_aliases = gateway.cache.page_aliases(entry.key)
+
+    aliases_by_title: dict[str, list[str]] = {}
+    for req_title, target_title in resolved.items():
+        if req_title != target_title:
+            aliases_by_title.setdefault(target_title, []).append(req_title)
+    if len(records) == 1:
+        only_title = records[0]["title"]
+        for alias in stored_aliases:
+            if alias != only_title:
+                aliases_by_title.setdefault(only_title, []).append(alias)
+
+    for record in records:
+        if _fold_title(record["title"]) == needle:
+            return record
+    for record in records:
+        requested_as = record.get("requested_as")
+        if isinstance(requested_as, str) and _fold_title(requested_as) == needle:
+            return record
+        for alias in aliases_by_title.get(record["title"], ()):
+            if _fold_title(alias) == needle:
+                matched = dict(record)
+                matched.setdefault("requested_as", alias)
+                return matched
+
+    available = ", ".join(record["title"] for record in records) or "(none)"
+    raise UsageError(
+        f"no page titled {title!r} in cache entry {entry.key!r}; available titles: {available}"
+    )
 
 
 def cache_find(gateway: Gateway, title: str, limit: int = DEFAULT_CACHE_FIND_LIMIT) -> Envelope:
@@ -569,15 +817,19 @@ def cache_find(gateway: Gateway, title: str, limit: int = DEFAULT_CACHE_FIND_LIM
     matches = []
     for entry in gateway.cache.page_request_metadata():
         params = parse_qs(urlsplit(entry.url).query)
-        requested_titles = params.get("titles", params.get("page", [""]))[0].split("|")
+        requested_titles = _unique(params.get("titles", params.get("page", [""]))[0].split("|"))
+        entry_titles = _unique(entry.titles) or requested_titles
         matched_titles = _unique(
-            name for name in (*requested_titles, *entry.titles) if needle in _fold_title(name)
+            name
+            for name in (*requested_titles, *entry.titles, *entry.aliases)
+            if needle in _fold_title(name)
         )
         if not matched_titles:
             continue
         match = {
             "key": entry.key,
-            "titles": matched_titles,
+            "titles": entry_titles,
+            "matched_titles": matched_titles,
             "mode": _page_request_mode(params),
             "fetched_at": iso_utc(entry.fetched_at),
             "fresh": entry.stale_after > now,
@@ -597,14 +849,13 @@ def _fold_title(title: str) -> str:
 def _page_request_mode(params: dict[str, list[str]]) -> str:
     if params.get("action") == ["parse"]:
         return "section" if "section" in params else "sections"
-    if "rvslots" in params:
-        return "wikitext"
-    return "intro" if "exintro" in params else "extract"
+    base = "wikitext" if "rvslots" in params else ("intro" if "exintro" in params else "extract")
+    return f"{base}+imageinfo" if "iiprop" in params else base
 
 
 def cache_clear(gateway: Gateway, older_than: str | None = None) -> Envelope:
     seconds = parse_duration(older_than) if older_than else None
-    removed = gateway.cache.clear(older_than_seconds=seconds)
+    removed = gateway.cache.clear(older_than_seconds=seconds, now=gateway._clock())
     return Envelope.success({"removed": removed}, Meta(cached=True))
 
 

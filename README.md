@@ -86,10 +86,12 @@ The MCP server gives an agent the lookup tools; the skill teaches it when to rea
 | `osrs-lookup page <title...>` | Page extracts, wikitext, sections or image metadata, fetched in batches |
 | `osrs-lookup bucket ...` | Structured wiki tables, through a query or structured flags |
 | `osrs-lookup cache stats` | Hit rate, entry counts, upstream request totals, budget remaining |
-| `osrs-lookup cache inspect <key>` | One cache entry |
+| `osrs-lookup cache find <title>` | Find cached page responses by title without contacting the wiki |
+| `osrs-lookup cache inspect <key> [--title <title>]` | One cache entry, or one normalized page record when `--title` is set |
 | `osrs-lookup cache clear` | Removes cached content (never the limiter or budget state) |
 | `osrs-lookup skill` | Prints the companion skill text |
 | `osrs-lookup skill --check <path>` | Compares a placed skill copy with the canonical text |
+| `osrs-lookup --version` | Prints the installed package version (`-V` is the short form) |
 
 Every command accepts `--json` for a stable JSON result and prints readable text otherwise. Run `osrs-lookup <command> --help` for all options.
 
@@ -110,7 +112,7 @@ Every command accepts `--json` for a stable JSON result and prints readable text
 
 Answers are cached in a SQLite file per operating system, with a lifetime suited to each data source. A fresh cache hit costs no upstream request. By default, the gateway allows 20 upstream requests per rolling 15 minute window. When the budget is spent, the reported time tells you when the oldest counted request ages out. It does not reset the whole budget or reserve a slot for you. Cached answers remain available.
 
-Use `osrs-lookup cache stats` to see the budget and `osrs-lookup cache find "Abyssal whip"` to find cached page responses by title, even if they came from a batch. Pass a matching key to `osrs-lookup cache inspect` to read the cached response. Neither command contacts the wiki.
+Use `osrs-lookup cache stats` to see the budget and `osrs-lookup cache find "Abyssal whip"` to find cached page responses by title. Batched `page` lookups cache each page individually by canonical title and read mode, so later single-title or overlapping batch reads hit the cache. Pass a matching key to `osrs-lookup cache inspect <key> --title "Abyssal whip"` to read a normalized page record cleanly, or omit `--title` for the raw cached entry. Neither command contacts the wiki.
 
 ## MCP server
 

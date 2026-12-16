@@ -184,11 +184,29 @@ def cache_find(data: dict, meta: object) -> str:
         ]
         for entry in entries
     ]
-    return _table(["Key", "Mode", "Status", "Fetched", "Matching titles"], rows)
+    return _table(["Key", "Mode", "Status", "Fetched", "Titles"], rows)
 
 
 def cache_inspect(data: dict, meta: object) -> str:
     remaining = max(0, int(data["seconds_remaining"]))
+    if "page" in data:
+        status = f"fresh for another {remaining}s" if data["fresh"] else "expired"
+        header = f"key: {data['key']} ({status})"
+        record = data["page"]
+        if "sections" in record:
+            rendered = page({"page": record["title"], "sections": record["sections"]}, meta)
+        elif "section" in record:
+            rendered = page(
+                {
+                    "page": record["title"],
+                    "section": record["section"],
+                    "wikitext": record.get("wikitext"),
+                },
+                meta,
+            )
+        else:
+            rendered = _page_block(record)
+        return f"{header}\n\n{rendered}"
     return "\n".join(
         [
             f"key: {data['key']}",
